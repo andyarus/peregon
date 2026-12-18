@@ -1,5 +1,17 @@
 name: CI
 
+# NFR-05 · Как проверить Fast и Full в PR к trunk
+# Fast проверяет четыре корневых документа. В ссылках и изображениях Markdown
+# проверяется наличие файла в Git. Кодовые примеры, заголовки ссылок, внешние
+# URI, параметры и фрагменты не входят в сравнение. Проверяйте якоря вручную.
+# Имя сравнивается буквально и после одного декодирования процентов. Пробел
+# обозначайте %20, а буквальное сочетание %20 записывайте как %2520.
+# Для проверки измените ссылку на отсутствующий файл. Fast должен прерваться
+# с Broken relative link. Восстановите путь и добавьте заголовок в кавычках.
+# Выбор Full проверяйте без метки full-ci, меняя только один файл за раз.
+# src/CMakeLists.txt включает Full, src/otherCMakeLists.txt сам по себе — нет.
+# Остальные условия и ручной запуск описаны в AGENTS.md. Итог виден в Summary.
+
 on:
   pull_request:
     branches: [trunk]
@@ -29,6 +41,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Install pinned Markdown parser
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/markdown.txt" <<'REQ'
+          markdown-it-py==4.2.0 --hash=sha256:9f7ebbcd14fe59494226453aed97c1070d83f8d24b6fc3a3bcf9a38092641c4a
+          mdurl==0.1.2 --hash=sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8
+          REQ
+          python3 -I -m pip --disable-pip-version-check install --only-binary=:all: \
+            --require-hashes --target "$RUNNER_TEMP/markdown" -r "$RUNNER_TEMP/markdown.txt"
+
       - name: Check changes, documentation and build scope
         id: scope
         env:
@@ -37,8 +59,13 @@ jobs:
         shell: bash
         run: |
           python3 -I - <<'PY'
-          import os, re, subprocess
+          import os, posixpath, re, subprocess, sys
           from pathlib import Path
+          from urllib.parse import unquote
+
+          sys.path.insert(0, str(Path(os.environ['RUNNER_TEMP']) / 'markdown'))
+          from markdown_it import MarkdownIt
+          from markdown_it.tree import SyntaxTreeNode
 
           def git(*args):
               return subprocess.check_output(['git', *args]).decode('utf-8', 'surrogateescape')
@@ -53,14 +80,71 @@ jobs:
               base = git('hash-object', '-t', 'tree', '/dev/null').strip()
           subprocess.run(['git', 'diff', '--check', base, 'HEAD'], check=True)
           changed = paths('diff', '--name-only', '--no-renames', '-z', base, 'HEAD')
+          parser = MarkdownIt('commonmark').enable('table')
+          # Keep Unicode and literal spaces distinct from their encoded aliases.
+          parser.normalizeLink = lambda url: url
+
+          def missing_links(text, files):
+              # The four checked documents are at the root. Decode only the path,
+              # once, after recognising external URLs, query strings and fragments.
+              missing = set()
+              for node in SyntaxTreeNode(parser.parse(text)).walk():
+                  if node.type not in ('link', 'image'):
+                      continue
+                  target = node.attrs['href' if node.type == 'link' else 'src']
+                  if target.startswith('//') or re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:', target):
+                      continue
+                  path = re.split(r'[?#]', target, maxsplit=1)[0]
+                  if not path:
+                      continue
+                  # Preserve literal percent names accepted by the original file check.
+                  decoded = unquote(path, errors='surrogateescape')
+                  # normpath alone turns a directory ending into a file name.
+                  names = {
+                      posixpath.normpath(p.lstrip('/')) for p in (path, decoded)
+                      if posixpath.basename(p) not in ('', '.', '..')
+                  }
+                  if names.isdisjoint(files):
+                      missing.add(target)
+              return missing
+
+          # CI regression cases. Do not let a parser change silently ignore links.
+          for sample, files, expected in [
+              ('[spec](SPECIFICATION.md "Spec")', {'SPECIFICATION.md'}, set()),
+              ('[a](my%20file.md#intro)', {'my file.md'}, set()),
+              ('[a](my%20file.md)', {'my%20file.md'}, set()),
+              ('[a](my%2520file.md)', {'my%20file.md'}, set()),
+              ('[a](план%20А.md)', {'план%20А.md'}, set()),
+              ('[a](я.md)', {'%D1%8F.md'}, {'я.md'}),
+              ('[a](< a.md>)', {' a.md'}, set()),
+              ('[a](<a b.md>)', {'a%20b.md'}, {'a b.md'}),
+              ('[a](%FF.md)', {'\ufffd.md'}, {'%FF.md'}),
+              ('[x](./README.md)', {'README.md'}, set()),
+              ('[x](README.md%2F)', {'README.md%2F'}, set()),
+              ('[x](README.md%2F "Title")', {'README.md'}, {'README.md%2F'}),
+              ('[x](README.md/)', {'README.md'}, {'README.md/'}),
+              ('[x](README.md/.)', {'README.md'}, {'README.md/.'}),
+              ('[x](README.md/x/..)', {'README.md'}, {'README.md/x/..'}),
+              ('[mail](mailto:team@example.org) [phone](tel:123)', set(), set()),
+              ('`[example](missing.md)`', set(), set()),
+              ('[a](lost%20file.md "Title")', set(), {'lost%20file.md'}),
+              ('[a](gone.md)', set(), {'gone.md'}),
+              ('[a](my%2520file.md)', {'my file.md'}, {'my%2520file.md'}),
+              ('[a][ref]\n\n[ref]: lost.md', set(), {'lost.md'}),
+          ]:
+              if missing_links(sample, files) != expected:
+                  raise SystemExit(f'Link check regression: {sample}')
+
           for name in sorted(docs):
               file = Path(name)
-              if name not in tracked or file.is_symlink() or not file.read_text('utf-8').strip():
+              if name not in tracked or file.is_symlink() or not file.is_file():
                   raise SystemExit(f'Missing or empty document: {name}')
-              for target in re.findall(r'\]\(([^)]+)\)', file.read_text('utf-8')):
-                  path = target.split('#', 1)[0]
-                  if path and '://' not in path and Path(path).as_posix() not in tracked:
-                      raise SystemExit(f'Broken relative link in {name}: {target}')
+              text = file.read_text('utf-8')
+              if not text.strip():
+                  raise SystemExit(f'Missing or empty document: {name}')
+              broken = missing_links(text, tracked)
+              if broken:
+                  raise SystemExit(f'Broken relative link in {name}: {sorted(broken)!r}')
 
           cmake = 'CMakeLists.txt'
           project = cmake in tracked
@@ -71,16 +155,23 @@ jobs:
                   raise SystemExit('Expected a regular CMakeLists.txt')
           elif previous or any(Path(p).suffix.lower() in native for p in tracked):
               raise SystemExit('Missing root CMakeLists.txt')
-          full = os.environ['FULL'] == 'true' or any(
-              p.startswith(('.github/workflows/', 'cmake/'))
-              or p.endswith(('CMakeLists.txt', '.cmake', '.cmake.in'))
-              or p == 'CMakePresets.json' for p in changed)
+
+          def requires_full(path):
+              return (path.startswith(('.github/workflows/', 'cmake/'))
+                      or Path(path).name == 'CMakeLists.txt'
+                      or path.endswith(('.cmake', '.cmake.in'))
+                      or path == 'CMakePresets.json')
+
+          if not requires_full('src/CMakeLists.txt') or requires_full('src/otherCMakeLists.txt'):
+              raise SystemExit('Full scope regression: check the exact CMakeLists.txt basename')
+          full = os.environ['FULL'] == 'true' or any(map(requires_full, changed))
           build = project and (full or not changed.issubset(docs))
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               for key, value in [('project', project), ('build', build), ('full', full)]:
                   print(f'{key}={str(value).lower()}', file=out)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
               print('Revision:', git('rev-parse', 'HEAD').strip(), file=out)
+              print('\nMarkdown file checks passed. Full requested:', full, file=out)
               if not build:
                   print('Build and tests skipped:', 'documentation only' if project
                         else 'no CMake project yet', file=out)

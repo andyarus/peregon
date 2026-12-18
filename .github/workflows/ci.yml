@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [trunk]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, edited]
+  push:
+    branches: [trunk]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fast:
+    name: Fast
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      project: ${{ steps.scope.outputs.project }}
+      full: ${{ steps.scope.outputs.full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check changes, documentation and build scope
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          FULL: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import os, re, subprocess
+          from pathlib import Path
+
+          def git(*args):
+              return subprocess.check_output(['git', *args]).decode('utf-8', 'surrogateescape')
+
+          def paths(*args):
+              return set(git(*args).split('\0')) - {''}
+
+          docs = {'AGENTS.md', 'ARCHITECTURE.md', 'README.md', 'SPECIFICATION.md'}
+          tracked = paths('ls-files', '-z')
+          base = os.environ['BASE']
+          if not base or base == '0' * 40:
+              base = git('hash-object', '-t', 'tree', '/dev/null').strip()
+          subprocess.run(['git', 'diff', '--check', base, 'HEAD'], check=True)
+          changed = paths('diff', '--name-only', '--no-renames', '-z', base, 'HEAD')
+          for name in sorted(docs):
+              file = Path(name)
+              if name not in tracked or file.is_symlink() or not file.read_text('utf-8').strip():
+                  raise SystemExit(f'Missing or empty document: {name}')
+              for target in re.findall(r'\]\(([^)]+)\)', file.read_text('utf-8')):
+                  path = target.split('#', 1)[0]
+                  if path and '://' not in path and Path(path).as_posix() not in tracked:
+                      raise SystemExit(f'Broken relative link in {name}: {target}')
+
+          cmake = 'CMakeLists.txt'
+          project = cmake in tracked
+          previous = paths('ls-tree', '-z', '--name-only', base, '--', cmake)
+          native = {'.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.qml'}
+          if project:
+              if Path(cmake).is_symlink() or not Path(cmake).is_file():
+                  raise SystemExit('Expected a regular CMakeLists.txt')
+          elif previous or any(Path(p).suffix.lower() in native for p in tracked):
+              raise SystemExit('Missing root CMakeLists.txt')
+          full = os.environ['FULL'] == 'true' or any(
+              p.startswith(('.github/workflows/', 'cmake/'))
+              or p.endswith(('CMakeLists.txt', '.cmake', '.cmake.in'))
+              or p == 'CMakePresets.json' for p in changed)
+          build = project and (full or not changed.issubset(docs))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              for key, value in [('project', project), ('build', build), ('full', full)]:
+                  print(f'{key}={str(value).lower()}', file=out)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              print('Revision:', git('rev-parse', 'HEAD').strip(), file=out)
+              if not build:
+                  print('Build and tests skipped:', 'documentation only' if project
+                        else 'no CMake project yet', file=out)
+          PY
+
+      - name: Validate workflows and Python syntax
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            --output "$archive"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum --check
+          tar -C "$RUNNER_TEMP" -xzf "$archive" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+          git ls-files -z -- '*.py' | xargs -0 -r python3 -I -m py_compile --
+
+      - name: Install Qt
+        if: steps.scope.outputs.build == 'true'
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.8.3'
+
+      - name: Linux build and quick tests
+        if: steps.scope.outputs.build == 'true'
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+          cmake --build build --parallel 2
+          ctest --test-dir build -LE '^(slow|integration)$' --output-on-failure --no-tests=error
+
+  full:
+    name: Full / ${{ matrix.os }}
+    needs: fast
+    if: needs.fast.outputs.full == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.8.3'
+
+      - name: Verify compilers and Qt modules
+        shell: bash
+        run: |
+          cmake --version
+          python --version
+          probe=$(mktemp -d)
+          cat > "$probe/CMakeLists.txt" <<'CMAKE'
+          cmake_minimum_required(VERSION 3.22)
+          project(ToolchainCheck LANGUAGES C CXX)
+          find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick Network Sql Test)
+          message(STATUS "Qt ${Qt6_VERSION}")
+          CMAKE
+          cmake -S "$probe" -B "$probe/out"
+          echo "Revision: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build project and run all registered tests
+        if: needs.fast.outputs.project == 'true'
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          config=Release
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            config=Debug
+            export CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+            export CXXFLAGS="$CFLAGS"
+          fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE="$config" -DBUILD_TESTING=ON
+          cmake --build build --config "$config" --parallel 2
+          ctest --test-dir build -C "$config" --output-on-failure --no-tests=error
+
+      - name: Report toolchain-only run
+        if: needs.fast.outputs.project == 'false'
+        shell: bash
+        run: echo 'No CMake project yet. Toolchain only. Build and tests skipped.' >> "$GITHUB_STEP_SUMMARY"

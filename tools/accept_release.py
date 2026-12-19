@@ -25,6 +25,15 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
+def scenario_mode(group, scenarios, system):
+    if group in ("services", "all"):
+        if system == "nt":
+            return "offscreen"
+        if scenarios:
+            return "xvfb"
+    return None
+
+
 def commands(group, binaries, output, scenarios):
     def binary(name):
         return binaries / (name + (".exe" if os.name == "nt" else ""))
@@ -33,13 +42,20 @@ def commands(group, binaries, output, scenarios):
         for mode in MINUTES if group == "instruments" else HISTORY:
             yield mode, 180, [binary("panel_probe"), mode]
     else:
+        yield "sources", 150, [sys.executable, ROOT / "tests/compare_sources.py",
+                               binary("source_direct_test"), binary("source_udp_test"), "--output", output]
+        yield "sources-http", 90, [binary("source_udp_test"), "--http"]
         yield "layout", 180, [binary("layout_test"), output / "layout"]
         yield "ports", 180, [sys.executable, ROOT / "tools/accept_ports.py", binary("peregon")]
         for case in QUEUE:
             yield "queue-" + case, 120, [binary("queue_acceptance_test"), case]
-        if scenarios:
-            yield "scenarios", 360, [sys.executable, ROOT / "tools/accept_scenarios.py",
-                                     binary("peregon"), output / "scenarios"]
+        mode = scenario_mode(group, scenarios, os.name)
+        if mode:
+            command = [sys.executable, ROOT / "tools/accept_scenarios.py", binary("peregon"),
+                       output / "scenarios"]
+            if mode == "offscreen":
+                command.append("--offscreen")
+            yield "scenarios-offscreen" if mode == "offscreen" else "scenarios", 360, command
 
 
 def validate(name, log, output):
@@ -53,7 +69,31 @@ def validate(name, log, output):
             result = re.fullmatch(r"http,requests=(\d+),slot_us=50000,latest_write_us=(\d+)", line)
             if not result or int(result[1]) != requests or int(result[2]) >= 50_000:
                 raise ValueError("Incomplete HTTP load")
-    if name == "layout":
+    if name == "sources":
+        summary, = [line for line in lines if line.startswith("PASS sources ")]
+        match = re.fullmatch(r"PASS sources steps=([1-9]\d*) direct=([a-f0-9]{64}) udp=([a-f0-9]{64})", summary)
+        if not match or int(match[1]) != 327 or match[2] == match[3]:
+            raise ValueError("Missing complete, distinct source runs")
+        for source, digest in zip(("direct", "udp"), match.groups()[1:], strict=True):
+            raw = (output / f"source-{source}.log").read_bytes()
+            if hashlib.sha256(raw).hexdigest() != digest or len(raw.splitlines()) != int(match[1]):
+                raise ValueError(f"Missing steps or changed trace for {source}")
+    elif name == "sources-http":
+        steps = [json.loads(line) for line in lines if re.match(r"^\[\d+,", line)]
+        if len(steps) != 137 or lines.count("PASS http replies=137 faults=130") != 1:
+            raise ValueError("Incomplete HTTP trace")
+        if any(not isinstance(step, list) or len(step) != 9 or not isinstance(step[7], dict) for step in steps):
+            raise ValueError("Malformed HTTP observation")
+        for live, run in enumerate((steps[:68], steps[68:])):
+            stalled = [(s[0], s[7].get("source_errors"), s[7].get("connection"))
+                       for s in run if s[7].get("input_fault") is True]
+            expected = [(25 * n, n + 1, ("live" if n < 60 else "lost") if live else "waiting")
+                        for n in range(65)]
+            last = run[-1][7]
+            if (stalled != expected or last.get("frame") != 43 or last.get("connection") != "live"
+                    or last.get("input_fault") is not False or last.get("discarded_after_error") != 1):
+                raise ValueError("Missing HTTP observations during input failure or recovery")
+    elif name == "layout":
         folder = output / "layout"
         files = {f.stem for f in folder.glob("*.png") if f.stat().st_size}
         sizes = {f.stem for f in folder.glob("*.json") if json.loads(f.read_bytes())}
@@ -127,8 +167,11 @@ def validate(name, log, output):
                 markers.append("history,pending=repeat/refresh/close/return-before/return-after/quit")
             if not all(any(line.startswith(m) for line in lines) for m in markers):
                 raise ValueError("Missing history observations")
-    elif name == "scenarios":
+    elif name in ("scenarios", "scenarios-offscreen"):
+        mode = "offscreen" if name == "scenarios-offscreen" else "xvfb"
         data = json.loads((output / "scenarios/results.json").read_bytes())
+        if any(r.get("mode") != mode for r in data):
+            raise ValueError("Wrong scenario mode")
         expected = {("trip", 60, 60), ("overspeed", 50, 50), ("doors", 50, 50),
                     ("disconnect", 50, 20), ("errors", 6, 6), ("demo", 600, 540)}
         counts = Counter((r.get("scenario"), r.get("steps"), r.get("sent")) for r in data)
@@ -156,8 +199,12 @@ def execute(group, build, output, env, scenarios, report):
             for path in command:
                 if isinstance(path, Path) and path.parent == binaries:
                     report["binaries"][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+            child = env
+            if name in ("sources", "sources-http"):
+                child = environment(dict(env, QT_QPA_PLATFORM="offscreen"), os.name)
+                result["qpa"] = child["QT_QPA_PLATFORM"]
             with log.open("xb") as stream:
-                subprocess.run(command, cwd=ROOT, env=env, timeout=limit, check=True,
+                subprocess.run(command, cwd=ROOT, env=child, timeout=limit, check=True,
                                stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
             validate(name, log, output)
             result["passed"] = True
@@ -175,7 +222,8 @@ def save(report, output):
 
 
 def compile_release(group, build, output, env):
-    targets = {"services": ["layout_test", "queue_acceptance_test", "peregon"],
+    targets = {"services": ["layout_test", "queue_acceptance_test", "peregon",
+                            "source_direct_test", "source_udp_test"],
                "instruments": ["panel_probe"], "history": ["panel_probe"]}
     configure = ["cmake", "-S", ROOT, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
                  "-DBUILD_TESTING=ON", "-DPEREGON_WITH_QT=ON"]
@@ -223,7 +271,8 @@ def main():
         parser.error("Use a clean checkout and a new output path outside the checkout")
     output.mkdir(parents=True, exist_ok=False)
     env = environment(os.environ, os.name)
-    report = dict(group=args.group, scenarios=args.scenarios, revision=revision,
+    mode = scenario_mode(args.group, args.scenarios, os.name)
+    report = dict(group=args.group, scenarios=bool(mode), scenario_mode=mode, revision=revision,
                   source_tree=git("rev-parse", "HEAD^{tree}"), system=platform.platform(),
                   machine=platform.machine(), python=platform.python_version(),
                   cmake=subprocess.check_output(["cmake", "--version"], text=True).splitlines()[0],

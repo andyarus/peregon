@@ -109,11 +109,12 @@ def verify_requests(http):
 
 
 @contextmanager
-def panel(binary, db, udp, http, defaults=False, *, busy_udp=False, busy_http=False, session=None):
+def panel(binary, db, udp, http, defaults=False, *, busy_udp=False, busy_http=False, session=None,
+          trace=None):
     ports = [] if defaults else ["--udp-port", str(udp), "--http-port", str(http)]
     if session is not None:
         ports.extend(["--session", str(session)])
-    trace = db.with_suffix(".log")
+    trace = trace or db.with_suffix(".log")
     env = dict(os.environ, PEREGON_TRACE_BIND="1")
     with trace.open("xb") as log, process(binary, "--database", db, *ports, env=env, stderr=log) as child:
         deadline = time.monotonic() + 12
@@ -148,7 +149,7 @@ def shared_attempt(shared, udp):
     raise RuntimeError("Shared socket stole the panel's UDP port")
 
 
-def wait_database(child, db, frame=None):
+def wait_database(child, db, *frames):
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         check(child.poll() is None, "Unexpected panel exit")
@@ -157,7 +158,7 @@ def wait_database(child, db, frame=None):
                 conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.2)
                 try:
                     rows = conn.execute("SELECT frame FROM events ORDER BY id").fetchall()
-                    if (frame is None and not rows) or (frame is not None and rows == [(frame,)]):
+                    if rows == [(frame,) for frame in frames]:
                         return
                 finally:
                     conn.close()

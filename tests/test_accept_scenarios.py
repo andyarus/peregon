@@ -1,11 +1,13 @@
 """Offline negative controls for T-10 evidence. No Qt, display or network needed."""
 
+from pathlib import Path
+import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from simulator import peregon_simulator as sim
 from tools.accept_scenarios import (EVENTS, check_events, check_panel, check_sender,
-                                    expected_steps, REJECTIONS)
+                                    expected_steps, panel_window_or_offscreen, REJECTIONS)
 
 
 def example(name, session=7):
@@ -82,7 +84,48 @@ class AcceptanceTest(unittest.TestCase):
                     sequences.append(check_sender(plan, steps, session))
                     check_panel(name, plan, steps, session, samples)
                     check_events(name, plan, session, rows)
+                    for sample in samples:
+                        sample.pop("screen")
+                    check_panel(name, plan, steps, session, samples, offscreen=True)
+                    with self.assertRaises(ValueError):
+                        check_panel(name, plan, steps, session, samples)
                 self.assertEqual(*sequences)
+
+    def test_offscreen_waits_for_commits_before_stop(self):
+        ports = MagicMock()
+        child = ports.panel.return_value.__enter__.return_value
+        child.poll.return_value = None
+        db = Path("run/events.sqlite")
+        with patch.dict(sys.modules, {"accept_ports": ports}):
+            with panel_window_or_offscreen(None, "panel", db, "disconnect", 7, 4010, 4011) as window:
+                self.assertIsNone(window)
+                ports.expect.assert_called_once_with(child, 4010, 4011)
+                ports.wait_database.assert_not_called()
+            ports.wait_database.assert_called_once_with(child, db, 0, 9, 10)
+            child.poll.return_value = 1
+            with self.assertRaises(ValueError):
+                with panel_window_or_offscreen(None, "panel", db, "errors", 8, 4010, 4011):
+                    pass
+
+    def test_offscreen_still_requires_every_rest_state(self):
+        for name, index, field, bad in (("errors", 4, "age_ms", 0),
+                                        ("disconnect", 30, "connection", "live"),
+                                        ("overspeed", 14, "alarms", {}),
+                                        ("demo", 420, "readings", None)):
+            with self.subTest(name=name):
+                plan = expected_steps(name)
+                steps, samples, _ = example(name)
+                for sample in samples:
+                    sample.pop("screen")
+                samples[index]["status"][field] = bad
+                with self.assertRaises(ValueError):
+                    check_panel(name, plan, steps, 7, samples, offscreen=True)
+        steps, samples, _ = example("errors")
+        for sample in samples:
+            sample.pop("screen")
+        with self.assertRaises(ValueError):
+            check_panel("errors", expected_steps("errors"), steps, 7,
+                        samples[:3] + samples[4:], offscreen=True)
 
     def test_corrupt_evidence(self):
         name = "errors"

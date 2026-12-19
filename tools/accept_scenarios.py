@@ -1,6 +1,7 @@
-"""T-10. Run the production panel and simulator twice per scenario under Xvfb."""
+"""T-10. Run the production panel and simulator twice per scenario under Xvfb or explicitly offscreen."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -104,12 +105,13 @@ def appearance(body):
     return body["connection"], body["alarms"]
 
 
-def check_panel(name, plan, steps, session, samples):
+def check_panel(name, plan, steps, session, samples, *, offscreen=False):
     states = list(expected_panel(name, plan, steps, session))
     origin = steps[0]["scheduled_ns"]
     require(samples and samples[0]["ns"] < origin, "No observation before simulator start")
     require(samples[-1]["ns"] >= origin + len(plan) * INTERVAL_NS, "Short observation")
-    blank = samples[0]["screen"]["speed"]
+    require(offscreen or "screen" in samples[0], "Missing initial screen")
+    blank = None if offscreen else samples[0]["screen"]["speed"]
     shown = False
     revision = index = -1
     current = previous = None
@@ -126,7 +128,7 @@ def check_panel(name, plan, steps, session, samples):
             index += 1
             require(index < len(states), where)
             state, start, last = states[index]
-            if index and appearance(state) != appearance(states[index - 1][0]):
+            if not offscreen and index and appearance(state) != appearance(states[index - 1][0]):
                 require(shown, f"Missing screen before {where}")
                 shown = False
             current = key
@@ -149,7 +151,7 @@ def check_panel(name, plan, steps, session, samples):
             for alarm, value in state["alarms"].items():
                 compare(screen[alarm + "_chip"], "21394a" if value == "active" else "3a2a19", where)
             shown = True
-    require(shown and index == len(states) - 1, f"Observed {index + 1}/{len(states)} states")
+    require((offscreen or shown) and index == len(states) - 1, f"Observed {index + 1}/{len(states)} states")
     if name == "demo":
         require(any(1_000_000_000 <= s["ns"] - origin < 2_000_000_000
                     and s["status"]["connection"] == "waiting" for s in samples), "Missing initial silence")
@@ -183,7 +185,7 @@ def observe(window, port, sender, duration, initial, log):
         sample = dict(ns=ns, status=body)
         if key != appearance(body):
             key, changed, captured = appearance(body), ns, False
-        if not captured and ns - changed >= 50_000_000:
+        if window is not None and not captured and ns - changed >= 50_000_000:
             sample["screen"] = screen_state(window)
             captured = True
         samples.append(sample)
@@ -192,22 +194,49 @@ def observe(window, port, sender, duration, initial, log):
             require(sender.returncode == 0, "Simulator failed")
             return samples
         require(time.monotonic() < deadline, "Simulator timed out")
-        time.sleep(0.015)
+        # The server closes each connection. Bound offscreen TCP use to
+        # at most 50 requests/s while sampling every 100 ms state.
+        time.sleep(0.020 if window is None else 0.015)
 
 
-def run(screen, binary, work, name, session, udp, http):
+@contextmanager
+def panel_window_or_offscreen(screen, binary, db, name, session, udp, http):
+    trace = db.parent / "panel.log"
+    if screen is None:
+        from accept_ports import expect, panel as start_panel, wait_database
+
+        # Wait for PG-READY after Qt startup, then verify both sockets by PID.
+        with start_panel(binary, db, udp, http, session=session, trace=trace) as panel:
+            expect(panel, udp, http)
+            yield None
+            # In short runs the first commit may still be pending.
+            wait_database(panel, db, 0, *(frame for frame, _ in EVENTS[name]))
+            require(panel.poll() is None, "Panel exited before forced stop")
+        return
+
     from Xlib import X
     from Xlib.protocol.event import ClientMessage
 
+    with trace.open("xb") as log, process(
+            binary, "--database", db, "--session", str(session), "--udp-port", str(udp),
+            "--http-port", str(http), stdout=log, stderr=subprocess.STDOUT) as panel:
+        window = panel_window(screen, panel)
+        yield window
+        window.send_event(ClientMessage(window=window, client_type=screen.intern_atom("WM_PROTOCOLS"),
+                          data=(32, [screen.intern_atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0])))
+        screen.flush()
+        require(panel.wait(timeout=10) == 0, "Panel shutdown failed")
+
+
+def run(screen, binary, work, name, session, udp, http):
     work.mkdir()
     db = work / "events.sqlite"
     plan = expected_steps(name)
     sender_log = work / "simulator.jsonl"
-    with (work / "panel.log").open("xb") as log, process(
-            binary, "--database", db, "--session", str(session), "--udp-port", str(udp),
-            "--http-port", str(http), stdout=log, stderr=subprocess.STDOUT) as panel:
-        window = panel_window(screen, panel)
-        initial = dict(ns=time.monotonic_ns(), status=status(http), screen=screen_state(window))
+    with panel_window_or_offscreen(screen, binary, db, name, session, udp, http) as window:
+        initial = dict(ns=time.monotonic_ns(), status=status(http))
+        if screen is not None:
+            initial["screen"] = screen_state(window)
         require(initial["status"]["connection"] == "waiting"
                 and initial["status"]["sqlite"] == "ready"
                 and initial["status"]["session"] == session, "Panel was not ready")
@@ -216,10 +245,6 @@ def run(screen, binary, work, name, session, udp, http):
             with process(sys.executable, SIMULATOR, "--scenario", name, "--session", str(session),
                          "--port", str(udp), stdout=output) as sender:
                 samples = observe(window, http, sender, len(plan) / 10, initial, observations)
-        window.send_event(ClientMessage(window=window, client_type=screen.intern_atom("WM_PROTOCOLS"),
-                          data=(32, [screen.intern_atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0])))
-        screen.flush()
-        require(panel.wait(timeout=10) == 0, "Panel shutdown failed")
     connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
     try:
         rows = connection.execute(
@@ -229,9 +254,10 @@ def run(screen, binary, work, name, session, udp, http):
         connection.close()
     steps = [json.loads(line) for line in sender_log.read_text().splitlines()]
     sequence = check_sender(plan, steps, session)
-    check_panel(name, plan, steps, session, samples)
+    check_panel(name, plan, steps, session, samples, offscreen=screen is None)
     run_id = check_events(name, plan, session, rows)
     result = dict(scenario=name, session=session, udp=udp, http=http, steps=len(steps),
+                  mode="offscreen" if screen is None else "xvfb",
                   sent=sum(p is not None for p in sequence), final=samples[-1]["status"], events=rows)
     return sequence, run_id, result
 
@@ -240,13 +266,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--offscreen", action="store_true",
+                        help="Check UDP, REST and SQLite without pixels or graceful shutdown")
     args = parser.parse_args()
-    from Xlib import display
     dest = args.destination.resolve()
     dest.mkdir(mode=0o700, parents=True)
-    os.environ.update(QT_QPA_PLATFORM="xcb", QT_QUICK_BACKEND="software", QT_SCALE_FACTOR="1",
+    os.environ.update(QT_QUICK_BACKEND="software", QT_SCALE_FACTOR="1",
                       QT_SCREEN_SCALE_FACTORS="1", QT_FONT_DPI="96")
-    screen = display.Display()
+    if args.offscreen:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        if os.name == "nt":
+            os.environ["QT_QPA_FONTDIR"] = str(Path(os.environ["SYSTEMROOT"]) / "Fonts")
+        screen = None
+    else:
+        from Xlib import display
+
+        os.environ["QT_QPA_PLATFORM"] = "xcb"
+        screen = display.Display()
     results, runs = [], set()
     try:
         for name in EVENTS:
@@ -263,7 +299,8 @@ def main():
                 results.append(result)
             compare(*sequences, f"Different packet sequences for {name}")
     finally:
-        screen.close()
+        if screen is not None:
+            screen.close()
     (dest / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     print(f"{len(results)} runs verified. Report: {dest / 'results.json'}")
 

@@ -145,7 +145,7 @@ if(PEREGON_WITH_QT)
             target_link_libraries(${target} PRIVATE source_panel_fixture Qt6::Test)
         endforeach()
         target_compile_definitions(source_udp_test PRIVATE TEST_UDP)
-        target_link_libraries(source_udp_test PRIVATE peregon_udp)
+        target_link_libraries(source_udp_test PRIVATE peregon_udp peregon_http)
         add_test(NAME input.acceptance
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_sources.py
                     $<TARGET_FILE:source_direct_test> $<TARGET_FILE:source_udp_test>)

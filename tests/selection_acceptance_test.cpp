@@ -250,6 +250,32 @@ struct Panel {
         render();
     }
 
+    QVariantList displayedRows() const
+    {
+        auto state = root->property("rows");
+        if (state.metaType() == QMetaType::fromType<QJSValue>())
+            state = state.value<QJSValue>().toVariant();
+        return state.toList();
+    }
+
+    void emptyJournal(bool historical) const
+    {
+        bool found = false;
+        for (auto *child : item("journal")->childItems()) {
+            if (!child->isVisible())
+                continue;
+            CHECK(!child->property("itemIndex").isValid());
+            if (child->property("text").toString() == (historical ? "История пуста" : "Текущий журнал пуст"))
+                found = true;
+        }
+        CHECK(found && displayedRows().isEmpty());
+        CHECK(!item("card")->isVisible() && root->property("selectedIndex").toInt() == -1);
+        CHECK(item("historyRefresh")->isVisible() == historical);
+        CHECK(item("historyNext")->isVisible() == historical);
+        if (historical)
+            CHECK(text("historyStatus") == "Конец истории" && !item("historyNext")->isEnabled());
+    }
+
     void verify(const Card &card, int index, bool historical, bool scrolling = false) const
     {
         CHECK(text("cardKey") == card.key && text("cardTitle") == card.title);
@@ -273,7 +299,7 @@ struct Panel {
             CHECK(selected == 1);
     }
 
-    void choose(int index, const Event &event, bool historical)
+    QPoint scrollTo(int index, const Event &event)
     {
         auto *list = item("listGesture");
         const auto point = list->mapToScene(list->boundingRect().center()).toPoint();
@@ -308,8 +334,15 @@ struct Panel {
                   QStringLiteral("#%1 %2").arg(event.sequence).arg(expected.title));
         }
         CHECK(hits == 1);
+        return target;
+    }
+
+    void choose(int index, const Event &event, bool historical)
+    {
+        const auto target = scrollTo(index, event);
+        const auto expected = cardFor(event);
         QTest::mousePress(&window, Qt::LeftButton, Qt::NoModifier, target, 0);
-        CHECK(list->property("pressedKey").toString() == expected.key);
+        CHECK(item("listGesture")->property("pressedKey").toString() == expected.key);
         chosen = expected;
         chosenIndex = index;
         QTest::mouseRelease(&window, Qt::LeftButton, Qt::NoModifier, target, 0);
@@ -337,6 +370,8 @@ void inspectAll(Panel &panel, const std::vector<Event> &events, bool history)
     const auto total = panel.trip.accepted_frames;
     const auto reads = panel.reads.size();
     const auto queued = panel.queued.size();
+    const auto source = panel.history();
+    const auto alarm = panel.text("speedAlarm");
     const auto count = int(events.size());
     if (history) {
         CHECK(panel.history().value("rows").toList().size() == count);
@@ -353,12 +388,22 @@ void inspectAll(Panel &panel, const std::vector<Event> &events, bool history)
     for (int i = 0; i < count; ++i) {
         panel.choose(i, events[count - i - 1], history);
         if (i == 0) {
+            const auto color = panel.root->property("color");
             panel.click("themeButton");
             panel.render();
+            CHECK(panel.root->property("color") != color && panel.text("speedAlarm") == alarm);
             panel.verify(cardFor(events.back()), 0, history);
         }
     }
     panel.window.transferred = {};
+    panel.click("screenButton");
+    panel.render();
+    CHECK(panel.item("overviewGesture")->isVisible() && !panel.item("card")->isVisible());
+    CHECK(panel.text("speedAlarm") == alarm);
+    panel.click("screenButton");
+    panel.render();
+    CHECK(panel.history() == source && panel.text("speedAlarm") == alarm);
+    panel.verify(cardFor(events.front()), count - 1, history);
     panel.click("closeCard");
     panel.render();
     CHECK(!panel.item("card")->isVisible() && panel.root->property("selectedIndex").toInt() == -1);
@@ -375,11 +420,17 @@ std::vector<Event> record(const QString &file, bool rollback, bool keepSpeedAlar
     });
     panel.click("screenButton");
     panel.render();
-    panel.read("historySource", {});
-    panel.ready();
-    CHECK(panel.history().value("rows").toList().isEmpty());
-    panel.click("historySource");
-    panel.render();
+    auto readEmpty = [&] {
+        panel.read("historySource", {});
+        panel.ready();
+        CHECK(panel.history().value("rows").toList().isEmpty());
+        panel.emptyJournal(true);
+        panel.click("historySource");
+        panel.render();
+    };
+    panel.emptyJournal(false);
+    readEmpty();
+    panel.emptyJournal(false);
 
     QUdpSocket sender;
     sender.setProxy(QNetworkProxy{QNetworkProxy::NoProxy});
@@ -478,6 +529,9 @@ std::vector<Event> record(const QString &file, bool rollback, bool keepSpeedAlar
         CHECK(panel.saved.size() == reference.size());
         for (std::size_t i = 0; i < reference.size(); ++i)
             checkEvent(panel.saved[i], reference[i]);
+    } else {
+        readEmpty();
+        CHECK(panel.text("storageWarning") == QStringLiteral("Не сохранено событий · %1").arg(eventCount));
     }
     inspectAll(panel, reference, false);
     panel.run.onAccepted({});
@@ -679,10 +733,7 @@ void currentEviction(const QString &file, bool unavailable)
         if (i >= 199) {
             panel.render();
             panel.verify(copy, i == 199 ? 199 : -1, false);
-            auto state = panel.root->property("rows");
-            if (state.metaType() == QMetaType::fromType<QJSValue>())
-                state = state.value<QJSValue>().toVariant();
-            const auto rows = state.toList();
+            const auto rows = panel.displayedRows();
             CHECK(rows.size() == 200);
             unsigned sequence = selected + i;
             for (const auto &entry : rows) {
@@ -837,7 +888,9 @@ void page(Panel &panel, int first)
 {
     panel.ready();
     const auto rows = panel.history().value("rows").toList();
-    CHECK(rows.size() == 50 && panel.item("historyNext")->isEnabled());
+    CHECK(rows.size() == 50 && panel.displayedRows() == rows);
+    CHECK(panel.item("historyNext")->isEnabled());
+    CHECK(panel.item("historyNext")->isVisible() && panel.text("historyStatus") == "На странице: 50");
     for (const auto &row : rows)
         CHECK(row.toMap().value("sequence").toInt() == first--);
 }
@@ -850,11 +903,26 @@ void lock(QSqlDatabase &db, bool acquire)
 
 void retry(Panel &panel, HistoryStore &writer, QSqlDatabase &db)
 {
+    const auto chosen = cardFor(seed(71));
     panel.choose(49, seed(71), true);
+    const auto original = panel.history().value("rows").toList();
+    panel.window.transferred = [&](InputTime, const QImage &image) {
+        CHECK(!image.isNull() && panel.displayedRows() == original);
+        panel.verify(chosen, 49, true, true);
+    };
+    panel.read("historyRefresh", {});
+    page(panel, 120);
+    // Refresh starts at the top. Bring 71 back into view without selecting it again.
+    panel.scrollTo(49, seed(71));
+    panel.verify(chosen, 49, true);
+    const auto beforeInsert = panel.history();
     CHECK(writer.append(seed(121)).isEmpty());
+    panel.render();
+    CHECK(panel.history() == beforeInsert);
+    panel.verify(chosen, 49, true);
+    panel.window.transferred = {};
     panel.read("historyRefresh", {});
     page(panel, 121);
-    const auto chosen = cardFor(seed(71));
     panel.verify(chosen, -1, true);
 
     auto fail = [&](const char *button, std::optional<std::int64_t> boundary, int index) {
@@ -909,8 +977,10 @@ void delayed(Panel &panel, HistoryStore &writer, QSqlDatabase &db, DelayRead &ga
             panel.click("historySource");
             panel.render();
         }
-        if (action != Action::refresh)
-            CHECK(!panel.item("card")->isVisible() && !panel.history().value("open").toBool());
+        if (action != Action::refresh) {
+            CHECK(!panel.history().value("open").toBool());
+            panel.emptyJournal(false);
+        }
 
         // Prevent the newer read from finishing inside the mouse click when
         // checking the old-first order. Release immediately after dispatch.

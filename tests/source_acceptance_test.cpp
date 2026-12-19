@@ -2,8 +2,11 @@
 #include "presentation.hpp"
 #include "status_json.hpp"
 #ifdef TEST_UDP
+#include "status_server.hpp"
 #include "udp_source.hpp"
 #include <QDeadlineTimer>
+#include <QNetworkProxy>
+#include <QTcpSocket>
 #include <QThread>
 #include <QtEndian>
 #endif
@@ -19,6 +22,7 @@
 
 #include "source_fixture.hpp"
 
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -57,7 +61,9 @@ struct Source final : InputSource {
 #endif
     unsigned pending{}, attempts{};
     mutable unsigned polls{};
-    bool observeFrames{};
+    int firstNumber{}, zeroNumber{74};
+    bool stalled{};
+    std::function<void()> beforeTake, beforeDecode;
     QJsonArray removed;
     mutable unsigned decoded{};
     mutable bool pollError{};
@@ -75,7 +81,7 @@ struct Source final : InputSource {
     }
     void enqueue(unsigned number)
     {
-        const unsigned speed = number == 74 ? 0 : 420;
+        const unsigned speed = number == unsigned(zeroNumber) ? 0 : 420;
         const TelemetryInput frame{number, 1, speed, 60, -25, 480, 3100, 850, false};
 #ifdef TEST_UDP
         auto wire = QByteArray::fromHex("50470100000000000000003cffe701e00c1c035200010000");
@@ -115,18 +121,20 @@ struct Source final : InputSource {
     ReadStatus take() override
     {
         ++attempts;
-        const auto status = std::exchange(readStatus, ReadStatus::taken);
+        if (beforeTake)
+            beforeTake();
+        const auto status = stalled ? ReadStatus::error : std::exchange(readStatus, ReadStatus::taken);
         if (status != ReadStatus::error) {
             CHECK(pending && endpoint.take() == ReadStatus::taken);
             --pending;
-            if (observeFrames) {
+            if (firstNumber) {
                 // Read the actual removed unit for the test only. Count the
                 // dispatcher's calls to Source::decode independently.
                 const auto sample = endpoint.decode();
                 const auto *frame = std::get_if<TelemetryInput>(&sample);
-                const int number = 41 + int(removed.size());
+                const int number = firstNumber + int(removed.size());
                 CHECK(frame && frame->frame_number == number);
-                CHECK(frame->speed_tenths_kmh == (number == 74 ? 0 : 420));
+                CHECK(frame->speed_tenths_kmh == (number == zeroNumber ? 0 : 420));
                 removed.append(number);
             }
         }
@@ -134,6 +142,8 @@ struct Source final : InputSource {
     }
     Sample decode() const override
     {
+        if (beforeDecode)
+            beforeDecode();
         ++decoded;
         return endpoint.decode();
     }
@@ -193,7 +203,13 @@ QQuickItem *visual(QQuickItem *item, const QString &name)
     return nullptr;
 }
 
-void trace(bool boundary)
+enum class Case { ordinary, boundary, waitingFault, liveFault, stopFault, take, decode, accepted };
+
+struct Diagnostics {
+    std::function<void(const QByteArray &)> publish, verify;
+};
+
+void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
 {
     Source source;
     auto at = 0ms;
@@ -209,10 +225,14 @@ void trace(bool boundary)
 
     PanelSourceStatus status{true, 0, {}};
     Presentation window([] { CHECK(false); }, clock);
+    QByteArray json;
     std::uint64_t publications = 0;
     window.presentedState = [&](const TripSnapshot &state, const InputStats &input,
                                 const PanelSourceStatus &published) {
         CHECK(state == expected && input == stats && published.revision == publications);
+        json = statusJson(state, input, published);
+        if (http.publish)
+            http.publish(json);
         ++publications;
     };
     CHECK(window.start(model, status));
@@ -220,7 +240,9 @@ void trace(bool boundary)
     CHECK(QTest::qWaitForWindowExposed(&window));
     auto previous = model.snapshot();
     InputStats previousStats{};
+    unsigned turns = 0;
     InputLoop loop(source, model, clock, [&] {
+        ++turns;
         if (previous == model.snapshot() && previousStats == loop.stats())
             return;
         previous = model.snapshot();
@@ -234,12 +256,13 @@ void trace(bool boundary)
 
     const auto step = [&](Trigger trigger, bool publish = true) {
         const auto before = publications;
+        const auto shown = window.transfers();
         if (trigger == Trigger::tick)
             CHECK(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection));
         if (trigger == Trigger::ready)
             loop.notify();
         QCoreApplication::sendPostedEvents(&loop, QEvent::MetaCall);
-        CHECK(publications == before + publish);
+        CHECK(publications == before + publish && window.transfers() == shown);
         CHECK(model.snapshot() == expected && loop.stats() == stats);
         CHECK(model.lastAccepted() == stats.last_accepted);
         CHECK(observed.size() == events.size() && model.journal().size() == events.size());
@@ -251,11 +274,30 @@ void trace(bool boundary)
         const auto cards = window.scene().property("journalCards").toList();
         CHECK(cards.size() == qsizetype(events.size()));
         const auto rows = QJsonDocument::fromVariant(cards).toJson(QJsonDocument::Compact);
-        const auto state = statusJson(model.snapshot(), loop.stats(), status);
+        const auto state = QJsonDocument::fromJson(json).object();
+        CHECK(state.value("revision").toInteger(-1) == qint64(status.revision));
+        CHECK(state.value("input_fault") == QJsonValue(stats.fault));
+        CHECK(state.value("source_errors").toInteger(-1) == qint64(stats.failures));
+        CHECK(state.value("discarded_after_pause").toInteger(-1) == qint64(stats.discarded_pause));
+        CHECK(state.value("discarded_after_error").toInteger(-1) == qint64(stats.discarded_error));
+        CHECK(state.value("accepted_frames").toInteger(-1) == qint64(expected.accepted_frames));
+        CHECK(state.value("frame") == (expected.frame_number
+              ? QJsonValue(qint64(*expected.frame_number)) : QJsonValue(QJsonValue::Null)));
+        CHECK(state.value("age_ms") == (expected.age
+              ? QJsonValue(qint64(expected.age->count())) : QJsonValue(QJsonValue::Null)));
+        CHECK(state.value("connection").toString() == (expected.connection == Connection::live
+              ? "live" : expected.connection == Connection::lost ? "lost" : "waiting"));
+        if (expected.speed_tenths_kmh)
+            CHECK(state.value("readings").toObject().value("speed_tenths_kmh").toInteger(-1)
+                  == *expected.speed_tenths_kmh);
+        else
+            CHECK(state.value("readings").isNull());
+        if (http.verify)
+            http.verify(json);
         const auto removed = QJsonDocument(source.removed).toJson(QJsonDocument::Compact);
         std::printf("[%lld,%d,%u,%u,%u,%u,%s,%s,%s]\n", static_cast<long long>(at.count()),
                     int(trigger), source.pending, source.decoded, source.polls, source.attempts,
-                    removed.constData(), state.constData(), rows.constData());
+                    removed.constData(), json.constData(), rows.constData());
     };
     const auto send = [&](const Unit &unit) {
         CHECK(!source.pending);
@@ -266,22 +308,199 @@ void trace(bool boundary)
     };
     step(Trigger::ready, false);
     CHECK(publications == 1);
-    if (boundary) {
+    auto *root = window.scene().rootObject();
+    const auto diagnostics = [&] {
+        const auto point = visible(window, "screenButton")->mapToScene(QPointF(10, 10)).toPoint();
+        QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, point);
+        CHECK(root->property("diagnostics").toBool());
+        auto *pane = visible(window, "counters");
+        CHECK(pane->setProperty("scrollY", pane->property("maxY")));
+    };
+    const auto counters = [&] {
+        const auto label = [&](const QString &name, const QString &value) {
+            auto *item = visual(root, name);
+            CHECK(item && item->isVisible() && item->property("text").toString() == value);
+        };
+        label("serviceВход", stats.fault ? "Вход: Сбой операций" : "Вход: Работает");
+        label("counterПосле паузы", QString::number(stats.discarded_pause));
+        label("counterСбои входа", QString::number(stats.failures));
+        label("counterПосле ошибки", QString::number(stats.discarded_error));
+    };
+    if (test != Case::ordinary && test != Case::boundary) {
+        const bool waiting = test == Case::waitingFault;
+        source.firstNumber = waiting ? 42 : 41;
+        source.zeroNumber = 42;
+        QQuickView reference;
+        CHECK(load_panel(reference, expected, stats, status));
+        reference.resize(window.size());
+        reference.create();
+        reference.rootObject()->setSize(window.size());
+        // Compare the instrument and alarm glyphs after the real backing-store flush.
+        const auto instruments = [](const QImage &image) {
+            CHECK(image.size() == QSize(1280, 720) && image.devicePixelRatio() == 1);
+            return image.copy(0, 90, 1280, 344).convertToFormat(QImage::Format_Grayscale8);
+        };
+        QImage displayed;
+        window.transferred = [&](InputTime shown, const QImage &pixels) {
+            CHECK(shown == clock());
+            displayed = instruments(pixels);
+            text(window, "status", expected.connection == Connection::live ? "На связи"
+                 : expected.connection == Connection::lost ? "Нет связи" : "Ожидание данных");
+            text(window, "frame", expected.frame_number ? QString::number(*expected.frame_number) : "—");
+            text(window, "speed", !expected.speed_tenths_kmh ? "—"
+                 : *expected.speed_tenths_kmh == 0 ? "0,0" : "42,0");
+            const auto age = QStringLiteral("Возраст %1 мс").arg(expected.age
+                ? QString::number(expected.age->count()) : "—");
+            bool found = false;
+            for (auto *label : visible(window, "session")->parentItem()->childItems())
+                if (label->isVisible() && label->property("text").toString() == age)
+                    found = true;
+            CHECK(found);
+            CHECK(visible(window, "sourceStatus")->property("text").toString()
+                  .contains("Сбой операций входа") == stats.fault);
+        };
+        const auto draw = [&] {
+            displayed = {};
+            transfer(window);
+            update_panel(reference, expected, stats, status);
+            const auto target = instruments(reference.grabWindow());
+            CHECK(displayed.size() == target.size());
+            // Allow small antialiasing differences along the glyph contours.
+            for (int y = 0; y < target.height(); ++y) {
+                const auto *actual = displayed.constScanLine(y);
+                const auto *wanted = target.constScanLine(y);
+                for (int x = 0; x < target.width(); ++x)
+                    CHECK(qAbs(actual[x] - wanted[x]) <= 32);
+            }
+            if (root->property("diagnostics").toBool())
+                counters();
+        };
+        const auto expire = [&](milliseconds age) {
+            expected = {1, Connection::lost, Alarm::inactive, Alarm::inactive,
+                        expected.frame_number, age, {}, {}, {}, {}, {}, {}, {}, expected.accepted_frames, {}};
+            event(lost, *expected.frame_number, LossFacts{age, 1500ms});
+        };
+        unsigned accepted = 0;
+        const auto pause = [&] {
+            CHECK(at == 100ms && publications == 2 && source.attempts == 2);
+            CHECK(source.pending == unsigned(test == Case::take));
+            at += delay;
+            if (delay >= 1500ms)
+                expire(test == Case::take ? at : delay);
+        };
+        model.onAccepted([&](std::uint32_t n, InputTime read) {
+            CHECK(n == expected.frame_number && read == stats.last_accepted);
+            ++accepted;
+            CHECK(accepted == expected.accepted_frames);
+            if (n == 42 && test == Case::accepted)
+                pause();
+        });
+        const auto receive = [&](unsigned n, EventType type) {
+            expected = {1, Connection::live, Alarm::inactive, Alarm::inactive,
+                        n, 0ms, 420, 60, -25, 480, 3100, 850, false, accepted + 1, {}};
+            stats.last_accepted = clock();
+            event(type, n, FrameFacts{420, 60, false});
+            source.enqueue(n);
+            step(Trigger::ready);
+            CHECK(!source.pending && source.decoded == accepted && source.removed.last().toInt() == int(n));
+            draw();
+        };
+        if (!waiting)
+            receive(41, connected);
+        source.enqueue(42);
+        if (test == Case::waitingFault || test == Case::liveFault || test == Case::stopFault) {
+            source.stalled = stats.fault = true;
+            const auto polls = source.polls;
+            const auto attempts = source.attempts;
+            for (int i = 0; i <= 64; ++i) {
+                at = i * 25ms;
+                if (!waiting) {
+                    expected.age = at;
+                    if (at == 1500ms)
+                        expire(at);
+                }
+                ++stats.failures;
+                step(i ? Trigger::tick : Trigger::ready);
+                const auto before = turns;
+                for (int j = 0; j < 8; ++j) {
+                    loop.notify();
+                    QCoreApplication::sendPostedEvents(&loop, QEvent::MetaCall);
+                }
+                CHECK(turns == before && source.polls == polls + stats.failures);
+                CHECK(source.attempts == attempts + stats.failures && source.decoded == accepted);
+                CHECK(source.pending == 1 && source.endpoint.poll() == QueueState::available);
+                if (i == 0 || i == 59 || i == 60 || i == 64)
+                    draw();
+                if (i == 0)
+                    diagnostics();
+            }
+            at += 25ms;
+            if (test == Case::stopFault) {
+                // Leave a retry queued. Closing must cancel it even with input still pending.
+                const auto before = turns;
+                CHECK(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection));
+                window.allowClose = [&] { loop.stop(); return true; };
+                CHECK(window.close() && !window.isVisible());
+                window.allowClose = {};
+                step(Trigger::ready, false);
+                step(Trigger::tick, false);
+                CHECK(turns == before && source.pending && source.endpoint.poll() == QueueState::available);
+            } else {
+                source.stalled = stats.fault = false;
+                if (!waiting)
+                    expected.age = at;
+                ++stats.discarded_error;
+                step(Trigger::tick);
+                CHECK(source.polls == polls + stats.failures + 2 && source.decoded == accepted);
+                draw();
+            }
+        } else {
+            at = 100ms;
+            if (test == Case::take) {
+                source.beforeTake = pause;
+                ++stats.discarded_pause;
+            } else {
+                if (test == Case::decode)
+                    source.beforeDecode = pause;
+                expected = {1, Connection::live, Alarm::inactive, Alarm::inactive,
+                            42, delay, 0, 60, -25, 480, 3100, 850, false, 2, {}};
+                stats.last_accepted = clock();
+            }
+            step(Trigger::ready);
+            source.beforeTake = {};
+            source.beforeDecode = {};
+            CHECK(at == 100ms + delay && accepted == expected.accepted_frames && source.decoded == accepted);
+            draw();
+            if (delay == 1499ms) {
+                at += 1ms;
+                expire(1500ms);
+                step(Trigger::tick);
+                draw();
+            }
+        }
+        if (test != Case::stopFault) {
+            CHECK(!source.pending && source.removed.last().toInt() == 42);
+            CHECK(source.endpoint.poll() == QueueState::empty);
+            at += 1ms;
+            receive(43, waiting ? connected : restored);
+        }
+        window.transferred = {};
+        model.onAccepted({});
+        loop.stop();
+        window.stop();
+        return;
+    }
+
+    if (test == Case::boundary) {
         // T-03. Fail the size check at the adapter boundary, before the
         // final unit can be consumed. No ready notification after the pause.
-        source.observeFrames = true;
+        source.firstNumber = 41;
         std::vector<std::uint32_t> accepted;
         model.onAccepted([&](std::uint32_t n, InputTime read) {
             CHECK(read == clock() && (n == 41 || n == 75));
             accepted.push_back(n);
         });
-        const auto point = visible(window, "screenButton")->mapToScene(QPointF(10, 10)).toPoint();
-        QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, point);
-        auto *root = window.scene().rootObject();
-        CHECK(root->property("diagnostics").toBool());
-        auto *pane = visible(window, "counters");
-        CHECK(pane->setProperty("scrollY", pane->property("maxY")));
-
+        diagnostics();
         window.transferred = [&](InputTime read, const QImage &) {
             if (read < InputTime{} + 2100ms || accepted.size() == 2)
                 return;
@@ -292,19 +511,7 @@ void trace(bool boundary)
         };
         const auto checkLoss = [&] {
             transfer(window);
-            const auto checkLabel = [&](const QString &name, const QString &value) {
-                auto *label = visual(root, name);
-                CHECK(label && label->isVisible() && label->property("text").toString() == value);
-            };
-            checkLabel("serviceВход", stats.fault ? "Вход: Сбой операций" : "Вход: Работает");
-            checkLabel("counterПосле паузы", QString::number(stats.discarded_pause));
-            checkLabel("counterСбои входа", QString::number(stats.failures));
-            checkLabel("counterПосле ошибки", "0");
-            const auto json = QJsonDocument::fromJson(statusJson(model.snapshot(), loop.stats(), status)).object();
-            CHECK(json.value("input_fault") == QJsonValue(stats.fault));
-            CHECK(json.value("source_errors").toInteger(-1) == qint64(stats.failures));
-            CHECK(json.value("discarded_after_pause").toInteger(-1) == qint64(stats.discarded_pause));
-            CHECK(json.value("discarded_after_error").toInteger(-1) == 0);
+            counters();
             CHECK(source.decoded == 1 && accepted.size() == 1 && accepted.front() == 41);
         };
 
@@ -501,12 +708,66 @@ void trace(bool boundary)
     CHECK(source.pending == 1 && source.decoded == decoded + 1);
     window.stop();
 }
+#ifdef TEST_UDP
+// A separate pass keeps the two stage A traces free of background services.
+void faultWithHttp()
+{
+    quint16 port = 0;
+    StatusServer server(0);
+    QObject::connect(&server, &StatusServer::listening, &server, [&](quint16 bound, const QString &error) {
+        CHECK(error.isEmpty());
+        port = bound;
+    });
+    server.start();
+    CHECK(QTest::qWaitFor([&] { return port != 0; }, 5000));
+    int replies = 0, faults = 0;
+    const Diagnostics http{
+        [&](const QByteArray &body) { server.publish(body); },
+        [&](const QByteArray &expected) {
+            QTcpSocket client;
+            client.setProxy(QNetworkProxy{QNetworkProxy::NoProxy});
+            client.connectToHost(QHostAddress::LocalHost, port);
+            const QByteArray request = "GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            CHECK(client.write(request) == request.size());
+            CHECK(QTest::qWaitFor([&] { return client.state() == QAbstractSocket::UnconnectedState; }, 5000));
+            const auto response = client.readAll();
+            const auto end = response.indexOf("\r\n\r\n");
+            CHECK(end > 0 && response.startsWith("HTTP/1.1 200 OK\r\n"));
+            CHECK(response.contains("\r\nContent-Type: application/json\r\n"));
+            CHECK(response.mid(end + 4) == expected);
+            ++replies;
+            if (QJsonDocument::fromJson(expected).object().value("input_fault").toBool())
+                ++faults;
+        }};
+    trace(Case::waitingFault, 0ms, http);
+    trace(Case::liveFault, 0ms, http);
+    server.stop();
+    CHECK(server.wait(5000));
+    CHECK(faults == 130 && replies == 137);
+    std::printf("PASS http replies=%d faults=%d\n", replies, faults);
+}
+#endif
 } // namespace
 
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
-    trace(false);
-    trace(true);
+#ifdef TEST_UDP
+    if (argc == 2 && QByteArray(argv[1]) == "--http") {
+        faultWithHttp();
+        return 0;
+    }
+#endif
+    CHECK(argc == 1);
+    trace(Case::ordinary);
+    trace(Case::boundary);
+    trace(Case::waitingFault);
+    trace(Case::liveFault);
+    trace(Case::take, 1500ms);
+    for (const auto delay : {1499ms, 1500ms, 2100ms}) {
+        trace(Case::decode, delay);
+        trace(Case::accepted, delay);
+    }
+    trace(Case::stopFault);
 }

@@ -1,11 +1,13 @@
 """Negative controls for the Release evidence collected in each job."""
 
+import hashlib
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from tools.accept_release import commands, environment, validate
+from tools.accept_release import commands, environment, scenario_mode, validate
 
 
 class Evidence(unittest.TestCase):
@@ -28,12 +30,51 @@ class Evidence(unittest.TestCase):
         self.assertNotIn("QT_QPA_FONTDIR", environment({"QT_QPA_PLATFORM": "xcb"}, "posix"))
 
     def test_required_results(self):
-        for group, count in (("instruments", 5), ("history", 4), ("services", 8)):
+        for group, count in (("instruments", 5), ("history", 4), ("services", 10)):
             cases = list(commands(group, self.output, self.output, True))
             self.assertEqual(len({name for name, _, _ in cases}), count)
             for name, _, _ in cases:
                 with self.subTest(case=name), self.assertRaises((OSError, ValueError)):
                     self.check(name, "")
+
+    def test_source_logs(self):
+        first, second = b'[1]\n' * 327, b'[4]\r\n' * 327
+        direct, udp = hashlib.sha256(first).hexdigest(), hashlib.sha256(second).hexdigest()
+        report = f"PASS sources steps=327 direct={direct} udp={udp}"
+        (self.output / "source-direct.log").write_bytes(first)
+        path = self.output / "source-udp.log"
+        path.write_bytes(second)
+        self.check("sources", report)
+        for bad in (report.replace(udp, direct), report.replace("steps=327", "steps=1"),
+                    report + "\n" + report):
+            with self.assertRaises(ValueError):
+                self.check("sources", bad)
+        path.write_bytes(second.replace(b"4", b"5"))
+        with self.assertRaises(ValueError):
+            self.check("sources", report)
+
+    def test_http_during_fault(self):
+        def sample(at, status, failures=0, frame=None):
+            data = dict(input_fault=bool(failures), source_errors=failures, connection=status,
+                        frame=frame, discarded_after_error=int(at >= 1625))
+            return json.dumps([at, 0, 0, 0, 0, 0, [], data, []]) + "\n"
+
+        log = ""
+        for live in (False, True):
+            log += sample(0, "waiting")
+            if live:
+                log += sample(0, "live", frame=41)
+            for n in range(65):
+                state = ("live" if n < 60 else "lost") if live else "waiting"
+                log += sample(25 * n, state, n + 1)
+            log += sample(1625, "lost" if live else "waiting") + sample(1626, "live", frame=43)
+        log += "PASS http replies=137 faults=130\n"
+        self.check("sources-http", log)
+        for bad in (log.replace("137", "136"), log.replace('"lost"', '"live"', 1),
+                    log.replace("[1500,", "[1499,", 1), log.replace('"frame": 43', '"frame": 42', 1),
+                    log.replace(sample(0, "waiting"), "[0, 0]\n", 1)):
+            with self.assertRaises(ValueError):
+                self.check("sources-http", bad)
 
     def test_minute_and_outages(self):
         minute = "".join(f"frame,{i},0,0,0\n" for i in range(101, 701))
@@ -101,6 +142,26 @@ class Evidence(unittest.TestCase):
         attempts = "".join(f"{n},{n+1},1,2,1,{int(n != 257)}\n" for n in range(259))
         self.check("queue-rollback", attempts + summary)
 
+    def test_scenario_commands(self):
+        for system, switch, mode in (("posix", False, None), ("posix", True, "xvfb"),
+                                     ("nt", False, "offscreen")):
+            with self.subTest(system=system, switch=switch), patch("tools.accept_release.os") as host:
+                host.name = system
+                for group in ("services", "all"):
+                    self.assertEqual(scenario_mode(group, switch, system), mode)
+                for group in ("history", "instruments"):
+                    self.assertIsNone(scenario_mode(group, switch, system))
+                cases = commands("services", self.output, self.output, switch)
+                checks = [(name, cmd) for name, _, cmd in cases if name.startswith("scenarios")]
+                if mode is None:
+                    self.assertEqual(checks, [])
+                    continue
+                (name, cmd), = checks
+                self.assertEqual(name, "scenarios-offscreen" if mode == "offscreen" else "scenarios")
+                self.assertEqual("--offscreen" in cmd, mode == "offscreen")
+                self.assertEqual(cmd[2].name, "peregon.exe" if system == "nt" else "peregon")
+                self.assertEqual(cmd[3], self.output / "scenarios")
+
     def test_scenarios(self):
         (self.output / "scenarios").mkdir()
         path = self.output / "scenarios/results.json"
@@ -108,10 +169,22 @@ class Evidence(unittest.TestCase):
         for name, steps, sent in (("demo", 600, 540), ("errors", 6, 6), ("disconnect", 50, 20),
                                   ("trip", 60, 60), ("overspeed", 50, 50), ("doors", 50, 50)):
             for _ in range(2):
-                results.append(dict(scenario=name, steps=steps, sent=sent, session=1001 + len(results)))
+                results.append(dict(scenario=name, steps=steps, sent=sent,
+                                    mode="xvfb", session=1001 + len(results)))
         path.write_text(json.dumps(results))
         self.check("scenarios", "")
-        results[1]["session"] = results[0]["session"]
+        with self.assertRaises(ValueError):
+            self.check("scenarios-offscreen", "")
+        for result in results:
+            result["mode"] = "offscreen"
         path.write_text(json.dumps(results))
+        self.check("scenarios-offscreen", "")
         with self.assertRaises(ValueError):
             self.check("scenarios", "")
+        results[1]["session"] = results[0]["session"]
+        for mode, name in (("xvfb", "scenarios"), ("offscreen", "scenarios-offscreen")):
+            for result in results:
+                result["mode"] = mode
+            path.write_text(json.dumps(results))
+            with self.assertRaises(ValueError):
+                self.check(name, "")

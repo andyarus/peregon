@@ -169,6 +169,24 @@ if(PEREGON_WITH_QT)
         set_tests_properties(panel.layout probe.calibration PROPERTIES TIMEOUT 120
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=1")
 
+        add_executable(frames_acceptance_test tests/frames_acceptance_test.cpp)
+        target_link_libraries(frames_acceptance_test PRIVATE source_panel_fixture peregon_udp Qt6::Test)
+        add_test(NAME panel.frames COMMAND frames_acceptance_test)
+        set_tests_properties(panel.frames PROPERTIES TIMEOUT 90
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=1")
+
+        add_executable(services_acceptance_test tests/services_acceptance_test.cpp)
+        target_link_libraries(services_acceptance_test PRIVATE peregon_panel Qt6::Test Qt6::Sql)
+        add_test(NAME panel.services COMMAND services_acceptance_test)
+        set_tests_properties(panel.services PROPERTIES TIMEOUT 120 LABELS integration
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=1")
+
+        add_executable(selection_acceptance_test tests/selection_acceptance_test.cpp)
+        target_link_libraries(selection_acceptance_test PRIVATE peregon_panel Qt6::Test)
+        add_test(NAME panel.selection COMMAND selection_acceptance_test)
+        set_tests_properties(panel.selection PROPERTIES TIMEOUT 120 LABELS integration
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=1")
+
         add_executable(panel_history_test tests/panel_history_test.cpp)
         target_link_libraries(panel_history_test PRIVATE peregon_panel Qt6::Test)
         add_test(NAME panel.history COMMAND panel_history_test)
@@ -182,7 +200,8 @@ if(PEREGON_WITH_QT)
         if(WIN32)
             # Qt offscreen on Windows uses FreeType with a separate font directory.
             file(TO_CMAKE_PATH "$ENV{SystemRoot}/Fonts" system_fonts)
-            set_property(TEST input.acceptance panel.startup panel.history panel.layout probe.calibration probe.outage
+            set_property(TEST panel.frames panel.services panel.selection
+                input.acceptance panel.startup panel.history panel.layout probe.calibration probe.outage
                 APPEND PROPERTY ENVIRONMENT "QT_QPA_FONTDIR=${system_fonts}")
         endif()
     endif()

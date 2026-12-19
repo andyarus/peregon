@@ -11,11 +11,11 @@ def verify(suite, *, core_only, full):
     required = {"decoder.frame_crc", "model.startup", "model.events",
                 "input.dispatcher", "input.fields", "simulator.protocol", "history.view"}
     if full and not core_only:
-        required.update({"simulator.acceptance", "probe.outage"})
+        required.update({"simulator.acceptance", "probe.outage", "panel.services", "panel.selection"})
     if not core_only:
         required.update({"input.udp", "input.loop", "input.acceptance", "panel.startup", "panel.cards",
                          "history.store", "history.worker", "panel.history", "http.server",
-                         "probe.calibration", "panel.layout"})
+                         "probe.calibration", "panel.layout", "panel.frames"})
 
     passed = set()
     for case in suite.findall("testcase"):

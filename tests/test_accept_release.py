@@ -52,6 +52,23 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check("outages-load", outages.replace("outage,1,", "outage,2,"))
 
+    def test_dynamic_shutdown(self):
+        minute = "".join(f"frame,{i},0,0,0\n" for i in range(101, 701))
+        minute += "received=600 timely=600 held=50 received_held=50 timely_held=50 pairs=49\n"
+        closing = ("shutdown,pending=158,queued=401,saved=401,elapsed_us=22910000,"
+                   "expired=0,visible=0,http_running=0,done=1,unsaved=0,sqlite=ready\n")
+        for name in ("dynamic", "dynamic-small"):
+            self.check(name, closing + minute)
+            with self.assertRaises(ValueError):
+                self.check(name, closing + minute.replace("pairs=49", "pairs=39"))
+            for bad in ("", closing * 2, closing.replace("401", "0"), closing.replace("158", "2"),
+                        closing.replace("saved=401", "saved=400"), closing.replace("expired=0", "expired=1"),
+                        closing.replace("22910000", "60000000"), closing.replace("unsaved=0", "unsaved=1"),
+                        closing.replace("done=1", "done=0"), closing.replace("visible=0", "visible=1"),
+                        closing.replace("http_running=0", "http_running=1")):
+                with self.subTest(case=name, bad=bad), self.assertRaises(ValueError):
+                    self.check(name, bad + minute)
+
     def test_services(self):
         with self.assertRaises(ValueError):
             self.check("ports", "default passed\ncustom passed\n")

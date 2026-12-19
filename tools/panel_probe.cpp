@@ -338,14 +338,65 @@ void startPanel(PanelRun &run, QSize size, bool http)
             "No output or bound port");
 }
 
-void stopPanel(PanelRun &run)
+// Dynamic T-16 can leave hundreds of real FULL transactions outstanding.
+// Count only successful main-thread replies as progress, never input or redraws.
+struct WriteProgress {
+    int queued{}, saved{}, pending{};
+    Time start{}, lastReply{};
+    bool draining{}, stalled{};
+
+    void begin(Time now)
+    {
+        pending = queued - saved;
+        start = lastReply = now;
+        draining = true;
+    }
+    bool expired(Time now) const
+    {
+        const auto progress = pending > 2 ? lastReply : start;
+        return stalled || now - progress >= 10s || now - start >= 60s;
+    }
+    void observe(bool committed, Time now)
+    {
+        if (committed) {
+            ++saved;
+            if (draining) {
+                // A late reply during event processing must not hide a stall.
+                stalled = expired(now);
+                lastReply = now;
+            }
+        } else {
+            ++queued;
+        }
+    }
+};
+
+void stopPanel(PanelRun &run, WriteProgress *writes = nullptr)
 {
     run.window().transferred = {};
+    WriteProgress simple;
+    auto &drain = writes ? *writes : simple;
+    drain.begin(Clock::now());
     run.window().close();
-    QDeadlineTimer closing(10000);
-    while (run.window().isVisible() && !closing.hasExpired())
+    while (run.window().isVisible() && !drain.expired(Clock::now()))
         QTest::qWait(5);
+    const auto end = Clock::now();
+    if (writes || run.window().isVisible() || drain.expired(end)) {
+        const auto state = run.window().scene().rootObject()->property("snapshot").toMap();
+        std::printf("shutdown,pending=%d,queued=%d,saved=%d,elapsed_us=%lld,"
+                    "expired=%d,visible=%d,http_running=%d,done=%d,unsaved=%s,sqlite=%s\n",
+                    drain.pending, writes ? writes->queued : -1, writes ? writes->saved : -1,
+                    micros(end, drain.start), int(drain.expired(end)), int(run.window().isVisible()),
+                    int(run.httpServer() && run.httpServer()->isRunning()),
+                    int(state.value("shutdownDone").toBool()),
+                    qUtf8Printable(state.value("unsaved").toString()),
+                    qUtf8Printable(state.value("sqliteStatus").toString()));
+        std::fflush(stdout);
+    }
+    require(!drain.expired(end), "Shutdown deadline exceeded");
     require(!run.window().isVisible(), "Unfinished shutdown or unsaved records");
+    if (writes)
+        require(writes->queued > 0 && writes->queued == writes->saved, "Missing SQLite replies");
 }
 
 void seedHistory(const QString &file)
@@ -579,6 +630,7 @@ void runMinute(Mode mode, QSize size = {1280, 720})
     require(dir.isValid(), "Cannot create isolated directory");
     const auto file = dir.filePath(QStringLiteral("bench.sqlite"));
     Trace trace;
+    WriteProgress writes;
     const bool reading = mode == Mode::history;
     const bool card = connectionCard(mode, size);
     if (reading)
@@ -599,6 +651,8 @@ void runMinute(Mode mode, QSize size = {1280, 720})
         return true;
     }, Clock::now, mode != Mode::baseline ? std::optional<quint16>{0} : std::nullopt);
     observe(run, trace, mode != Mode::baseline);
+    if (mode == Mode::dynamic)
+        run.onWrite([&](const auto &, bool committed) { writes.observe(committed, Clock::now()); });
     Time measureFrom = Time::max();
     run.window().transferred = [&](Time at, const QImage &pixels) {
         const bool day = reading && run.window().scene().rootObject()->property("dayTheme").toBool();
@@ -642,7 +696,7 @@ void runMinute(Mode mode, QSize size = {1280, 720})
                     "Missing warm-up card");
         }
     }
-    stopPanel(run);
+    stopPanel(run, mode == Mode::dynamic ? &writes : nullptr);
     require(!trace.missingCard, "Expected event card missing on a measured transfer");
     const auto sent = sender.get();
     checkSeries(trace, sent, mode);
@@ -718,8 +772,10 @@ void historyVariation(DuringRead action)
         run.window().close();
         require(!run.port() && run.window().isVisible() && history.saved.size() == 1
                 && !history.root->property("historyOpen").toBool(), "Quit did not cancel pending read");
+        const auto releasedAt = Clock::now();
         release.release();
         waitFor([&] { return !run.window().isVisible(); }, "Waiting for page blocked exit", 10000);
+        require(Clock::now() - releasedAt < 10s, "Exit after page cancellation was late");
         require(history.queued.size() == 3 && history.saved.size() == 3
                 && history.saved[1].type == peregon::EventType::speed_on
                 && history.saved[2].type == peregon::EventType::speed_off, "Unfinished writes at shutdown");

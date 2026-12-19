@@ -590,13 +590,19 @@ void closeWithPending(const QString &file, bool fail, bool second, int clients =
         CHECK(!active && !deadline.hasExpired() && run.window().isVisible() && commits == 1);
     }
     now += 1500ms;
+    const auto releasedAt = std::chrono::steady_clock::now();
     resume.release();
     if (fail) {
         until([&] { return run.window().finalStatusShown() && !text(run, "shutdownClose").isEmpty(); });
         CHECK(text(run, "shutdownUnsaved") == QStringLiteral("Несохранённых событий: 1"));
         run.window().close();
+        until([&] { return !run.window().isVisible(); });
+    } else {
+        const auto deadline = releasedAt + 10s;
+        while (run.window().isVisible() && std::chrono::steady_clock::now() < deadline)
+            QTest::qWait(5);
+        CHECK(!run.window().isVisible() && std::chrono::steady_clock::now() < deadline);
     }
-    until([&] { return !run.window().isVisible(); });
     CHECK(commits == 2 + int(second) - int(fail));
     CHECK(active == 0);
     for (int i = 0; i < clients; ++i)

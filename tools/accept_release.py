@@ -82,6 +82,17 @@ def validate(name, log, output):
                     (held < 49 or 100 * accepted < 99 * held or 100 * shown < 95 * held))
                 or (name.startswith("dynamic") and pairs < 40)):
             raise ValueError("Minute thresholds not reached")
+        if name.startswith("dynamic"):
+            closing, = [line for line in lines if line.startswith("shutdown,")]
+            counters = re.fullmatch(
+                r"shutdown,pending=(\d+),queued=(\d+),saved=(\d+),elapsed_us=(\d+),"
+                r"expired=0,visible=0,http_running=0,done=1,unsaved=0,sqlite=.+", closing)
+            if not counters:
+                raise ValueError("Missing successful shutdown")
+            pending, queued, saved, elapsed = map(int, counters.groups())
+            limit = 60_000_000 if pending > 2 else 10_000_000
+            if not (0 < queued == saved and pending <= queued and elapsed < limit):
+                raise ValueError("Incomplete or late SQLite confirmations")
         if name.startswith("history"):
             markers = ["history,action_us=", "history,inside_images=",
                        "history,id=121,sequence=2,frame=301,committed=1"]

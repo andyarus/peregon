@@ -8,19 +8,25 @@
 #include <QTcpSocket>
 
 #include <QDeadlineTimer>
+#include <QEvent>
+#include <QEventLoop>
 #include <QGuiApplication>
 #include <QQuickItem>
 #include <QSemaphore>
 #include <QSGRendererInterface>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
+#include <QTimer>
 #include <QUdpSocket>
+#include <QtEndian>
 
 #include <atomic>
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <source_location>
 
 namespace {
@@ -94,6 +100,17 @@ void sendFrame(PanelRun &run, unsigned index)
     until([&] { return text(run, "speed") == speeds[index]; });
 }
 
+QJsonObject checkStatus(PanelRun &run, const QByteArray &response)
+{
+    CHECK(response.startsWith("HTTP/1.1 200 OK\r\n"));
+    const auto doc = QJsonDocument::fromJson(response.mid(response.indexOf("\r\n\r\n") + 4));
+    CHECK(doc.isObject());
+    const auto json = doc.object();
+    CHECK(text(run, "diagnosticsTitle") == QStringLiteral("Текущий запуск · ревизия %1")
+              .arg(json.value("revision").toInteger(-1)));
+    return json;
+}
+
 QJsonObject queryStatus(PanelRun &run)
 {
     QTcpSocket client;
@@ -102,14 +119,30 @@ QJsonObject queryStatus(PanelRun &run)
     const QByteArray get("GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(client.write(get) == get.size());
     until([&] { return client.state() == QAbstractSocket::UnconnectedState; });
-    const auto response = client.readAll();
-    CHECK(response.startsWith("HTTP/1.1 200 OK\r\n"));
-    const auto doc = QJsonDocument::fromJson(response.mid(response.indexOf("\r\n\r\n") + 4));
-    CHECK(doc.isObject());
-    const auto json = doc.object();
-    CHECK(text(run, "diagnosticsTitle") == QStringLiteral("Текущий запуск · ревизия %1")
-              .arg(json.value("revision").toInteger(-1)));
-    return json;
+    return checkStatus(run, client.readAll());
+}
+
+// Do not service the GUI queue while a continuation is pending after packet 32.
+// The client and the actual HTTP server each have their own event loop.
+QJsonObject frozenStatus(PanelRun &run)
+{
+    QByteArray response;
+    std::unique_ptr<QThread> thread(QThread::create([port = run.httpPort(), &response] {
+        QEventLoop wait;
+        QTcpSocket client;
+        client.setProxy(QNetworkProxy{QNetworkProxy::NoProxy});
+        QObject::connect(&client, &QTcpSocket::disconnected, &wait, &QEventLoop::quit);
+        QTimer::singleShot(5000, &wait, &QEventLoop::quit);
+        client.connectToHost(QHostAddress::LocalHost, port);
+        const QByteArray get("GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(client.write(get) == get.size());
+        wait.exec();
+        CHECK(client.state() == QAbstractSocket::UnconnectedState);
+        response = client.readAll();
+    }));
+    thread->start();
+    CHECK(thread->wait(8000));
+    return checkStatus(run, response);
 }
 
 void jsonFields()
@@ -207,6 +240,259 @@ void panelStatus(const QString &file)
     until([&] { return !run.window().isVisible(); });
 }
 
+// Observe the real receivers without swallowing or rescheduling their events.
+struct DeliveryTrace final : QObject {
+    InputLoop *input{};
+    HistoryWorker *history{};
+    int turns{};
+
+    DeliveryTrace() { QCoreApplication::instance()->installEventFilter(this); }
+    ~DeliveryTrace() override { QCoreApplication::instance()->removeEventFilter(this); }
+
+    void receiveUntil(auto done) const
+    {
+        CHECK(history);
+        const auto before = turns;
+        QDeadlineTimer deadline(5000);
+        while (!done() && !deadline.hasExpired()) {
+            QCoreApplication::sendPostedEvents(history, QEvent::MetaCall);
+            if (!done())
+                QThread::msleep(1);
+        }
+        CHECK(done() && turns == before);
+    }
+
+    bool eventFilter(QObject *receiver, QEvent *event) override
+    {
+        if (event->type() == QEvent::MetaCall) {
+            if (auto *loop = dynamic_cast<InputLoop *>(receiver)) {
+                CHECK(!input || input == loop);
+                input = loop;
+                ++turns;
+            }
+            if (auto *worker = dynamic_cast<HistoryWorker *>(receiver)) {
+                CHECK(!history || history == worker);
+                history = worker;
+            }
+        }
+        return false;
+    }
+};
+
+void transfer(PanelRun &run)
+{
+    const auto before = run.window().transfers();
+    QEvent repaint(QEvent::UpdateRequest);
+    QCoreApplication::sendEvent(&run.window(), &repaint);
+    CHECK(run.window().transfers() == before + 1);
+}
+
+// T-12: only the failed write can publish the loss between these timer ticks.
+void writeFailureBetweenTicks(const QString &file)
+{
+    InputTime now{};
+    QSemaphore inserted, resume;
+    int inserts = 0, losses = 0;
+    bool saved = false;
+    TripSnapshot shown{};
+    std::uint64_t revision = 0;
+    PanelRun run(1, {8}, file, 0, [&](WriteStep step) {
+        if (step == WriteStep::inserted && ++inserts == 1) {
+            inserted.release();
+            CHECK(resume.tryAcquire(1, 15000));
+            return false;
+        }
+        return true;
+    }, [&] { return now; }, 0);
+    DeliveryTrace trace;
+    run.onWrite([&](const Event &event, bool acknowledged) {
+        if (event.type != EventType::lost)
+            return;
+        const auto *facts = std::get_if<LossFacts>(&event.facts);
+        CHECK(event.frame_number == 1 && facts && facts->age == 1505ms);
+        if (acknowledged)
+            saved = true;
+        else
+            ++losses;
+    });
+    run.window().presentedState = [&](const TripSnapshot &trip, const InputStats &,
+                                      const PanelSourceStatus &source) {
+        shown = trip;
+        revision = source.revision;
+        if (now == InputTime{1505ms}) {
+            CHECK(trip.connection == Connection::lost && trip.age == 1505ms);
+            CHECK(source.storage.unsaved == 1 && !trip.speed_tenths_kmh);
+        }
+    };
+    start(run);
+    press(run, "screenButton");
+    sendFrame(run, 0);
+    CHECK(inserted.tryAcquire(1, 5000));
+    for (auto age = 15ms; age <= 1490ms; age += 25ms) {
+        now = InputTime{age};
+        until([&] { return shown.age == age; });
+        CHECK(shown.connection == Connection::live && !losses);
+    }
+    const auto before = queryStatus(run);
+    CHECK(before.value("age_ms").toInt() == 1490 && before.value("sqlite") == QStringLiteral("ready"));
+    CHECK(before.value("connection") == QStringLiteral("live"));
+    CHECK(trace.input);
+    QCoreApplication::sendPostedEvents(trace.input, QEvent::MetaCall);
+    const auto previous = revision;
+    const auto turns = trace.turns;
+    now = InputTime{1505ms};
+    resume.release();
+    trace.receiveUntil([&] { return revision != previous; });
+    CHECK(revision == previous + 1 && losses == 1);
+    transfer(run);
+    CHECK(text(run, "status") == QStringLiteral("Нет связи"));
+    CHECK(text(run, "speed") == QStringLiteral("—") && text(run, "frame") == QStringLiteral("1"));
+    CHECK(text(run, "serviceSQLite").contains(QStringLiteral("Ошибка записи")));
+    CHECK(text(run, "diagnosticEvent0") == QStringLiteral("#2 Потеря связи"));
+    const auto lost = frozenStatus(run);
+    CHECK(lost.value("revision").toInteger(-1) == qint64(previous + 1));
+    CHECK(lost.value("connection") == QStringLiteral("lost") && lost.value("frame").toInt() == 1);
+    CHECK(lost.value("age_ms").toInt() == 1505 && lost.value("readings").isNull());
+    CHECK(lost.value("sqlite") == QStringLiteral("degraded") && lost.value("unsaved_events").toInt() == 1);
+    trace.receiveUntil([&] { return saved; });
+    CHECK(trace.turns == turns);
+    now = InputTime{1515ms};
+    until([&] { return shown.age == 1515ms; });
+    CHECK(shown.connection == Connection::lost && losses == 1);
+    CHECK(text(run, "diagnosticEvent0") == QStringLiteral("#2 Потеря связи"));
+    run.window().close();
+    until([&] { return run.window().finalStatusShown(); });
+    run.window().close();
+    until([&] { return !run.window().isVisible(); });
+}
+
+void resumeAfterPause(const QString &file, Trigger first, unsigned queued)
+{
+    const bool batch = queued == 33;
+    const auto pause = batch ? 1500ms : 2100ms;
+    const unsigned fresh = 42 + queued;
+    QSemaphore inserted, resume;
+    InputTime now{};
+    unsigned inserts = 0, accepted = 0, entries = 0;
+    bool saved = false, cleared = false;
+    PanelRun run(1, {9}, file, 0, [&](WriteStep step) {
+        if (!batch && step == WriteStep::inserted && ++inserts == 1) {
+            inserted.release();
+            CHECK(resume.tryAcquire(1, 15000));
+        }
+        return true;
+    }, [&] { return now; }, 0);
+    DeliveryTrace trace;
+    run.onAccepted([&](std::uint32_t frame, InputTime at) {
+        CHECK(++accepted <= 2 && at == now);
+        CHECK(accepted == 1 ? frame == 41 : cleared && frame == fresh);
+    });
+    run.onWrite([&](const Event &event, bool acknowledged) {
+        if (acknowledged) {
+            if (event.type == EventType::connected)
+                saved = true;
+            return;
+        }
+        constexpr EventType expected[]{EventType::connected, EventType::lost, EventType::restored};
+        CHECK(entries < 3 && event.type == expected[entries] && event.sequence == entries + 1);
+        CHECK(event.frame_number == (entries == 2 ? fresh : 41));
+        if (entries == 1)
+            CHECK(std::get<LossFacts>(event.facts).age == pause);
+        ++entries;
+    });
+    start(run);
+    press(run, "screenButton");
+    QUdpSocket sender;
+    CHECK(sender.bind(QHostAddress::LocalHost, 0, QUdpSocket::DontShareAddress));
+    const auto send = [&](quint32 number) {
+        auto packet = QByteArray::fromHex("504701000000002901a4003c000f01620c1d03db000112ef");
+        qToBigEndian(number, packet.data() + 4);
+        if (number > 41 && number < fresh)
+            qToBigEndian(quint16(0), packet.data() + 8);
+        quint16 crc = 0xffff;
+        for (int i = 0; i < 22; ++i) {
+            crc ^= static_cast<quint8>(packet[i]) << 8;
+            for (int bit = 0; bit < 8; ++bit)
+                crc = quint16((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
+        }
+        qToBigEndian(crc, packet.data() + 22);
+        CHECK(sender.writeDatagram(packet, QHostAddress::LocalHost, run.port()) == packet.size());
+    };
+    send(41);
+    until([&] { return accepted == 1 && (!batch || saved); });
+    if (!batch)
+        CHECK(inserted.tryAcquire(1, 5000));
+    CHECK(trace.input && trace.history);
+    auto *timer = trace.input->findChild<QTimer *>();
+    CHECK(timer && timer->isActive() && timer->interval() == 25);
+    QCoreApplication::sendPostedEvents(trace.input, QEvent::MetaCall);
+    auto *counts = item(run, "counters");
+    CHECK(counts && counts->setProperty("scrollY", counts->property("extent")));
+
+    const auto checkpoint = [&](int discarded, bool lost) {
+        const auto turns = trace.turns;
+        transfer(run);
+        const auto json = frozenStatus(run);
+        CHECK(trace.turns == turns);
+        CHECK(json.value("connection") == (lost ? QStringLiteral("lost") : QStringLiteral("live")));
+        const auto readings = json.value("readings");
+        CHECK(lost ? readings.isNull() : readings.toObject().value("speed_tenths_kmh").toInt() == 420);
+        CHECK(json.value("age_ms").toInt(-1) == (lost ? pause.count() : 0));
+        CHECK(json.value("frame").toInt() == int(cleared ? fresh : 41));
+        CHECK(json.value("accepted_frames").toInt() == (cleared ? 2 : 1));
+        CHECK(json.value("discarded_after_pause").toInt(-1) == discarded);
+        CHECK(json.value("discarded_after_error").toInt(-1) == 0);
+        CHECK(json.value("source_errors").toInt(-1) == 0 && !json.value("input_fault").toBool(true));
+        const QJsonObject zero{{"length", 0}, {"signature", 0}, {"version", 0}, {"flags", 0},
+            {"crc", 0}, {"range", 0}, {"session", 0}, {"duplicate", 0}, {"old_or_ambiguous", 0}};
+        CHECK(json.value("rejected").toObject() == zero);
+        const auto *counter = findItem(run.window().scene().rootObject(),
+                                       QStringLiteral("counterПосле паузы"));
+        CHECK(counter && counter->isVisible());
+        CHECK(counts->boundingRect().contains(counter->mapRectToItem(counts, counter->boundingRect())));
+        CHECK(counter->property("text").toString() == QString::number(discarded));
+        CHECK(text(run, "frame") == QString::number(cleared ? fresh : 41));
+        CHECK(text(run, "speed") == (lost ? QStringLiteral("—") : QStringLiteral("42,0")));
+        CHECK(text(run, "status") == (lost ? QStringLiteral("Нет связи") : QStringLiteral("На связи")));
+        CHECK(entries == (cleared ? 3u : lost ? 2u : 1u));
+    };
+    checkpoint(0, false);
+    now = InputTime{100ms};
+    for (unsigned n = 42; n < fresh; ++n)
+        send(n);
+    now = InputTime{pause};
+    if (!batch) {
+        resume.release();
+        trace.receiveUntil([&] { return saved; });
+        checkpoint(0, true);
+    }
+    // Deliver one notification at a time, including the second one on an
+    // already empty socket. A continuation was posted by the 32nd discard.
+    const auto deliver = [&](Trigger trigger) {
+        const auto before = trace.turns;
+        if (trigger == Trigger::tick)
+            CHECK(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection));
+        else if (trigger == Trigger::ready)
+            trace.input->notify();
+        QCoreApplication::sendPostedEvents(trace.input, QEvent::MetaCall);
+        CHECK(trace.turns == before + 1);
+    };
+    deliver(first);
+    checkpoint(batch ? 32 : 1, true);
+    if (batch)
+        deliver(Trigger::continuation);
+    else
+        deliver(first == Trigger::tick ? Trigger::ready : Trigger::tick);
+    checkpoint(int(queued), true);
+    cleared = true;
+    now += 25ms;
+    send(fresh);
+    until([&] { return accepted == 2; });
+    checkpoint(int(queued), false);
+    run.window().close();
+    until([&] { return !run.window().isVisible(); });
+}
+
 void occupiedPorts(const QString &file)
 {
     QTcpServer occupied;
@@ -217,12 +503,34 @@ void occupiedPorts(const QString &file)
     CHECK(!first.httpPort());
     sendFrame(first, 0);
     press(first, "screenButton");
-    CHECK(text(first, "serviceHTTP").contains(QStringLiteral("Ошибка")));
+    const auto httpError = QStringLiteral("HTTP: Ошибка · 127.0.0.1:%1 — ").arg(occupied.serverPort());
+    const auto udpError = QStringLiteral("Ошибка приёма · UDP 127.0.0.1:%1 · ").arg(first.port());
+    const auto cause = [](const QString &message, const QString &prefix) {
+        CHECK(message.startsWith(prefix) && !message.mid(prefix.size()).trimmed().isEmpty());
+    };
+    cause(text(first, "serviceHTTP"), httpError);
+    CHECK(text(first, "speed") == QStringLiteral("55,0"));
+    {
+        PanelRun both(1, {10}, file + ".both", first.port(), {}, [] { return InputTime{}; },
+                      occupied.serverPort());
+        both.start();
+        until([&] { return both.window().transfers() > 0; });
+        CHECK(!both.port() && !both.httpPort());
+        press(both, "screenButton");
+        transfer(both);
+        cause(text(both, "serviceHTTP"), httpError);
+        cause(text(both, "sourceStatus"), udpError);
+        CHECK(text(both, "status") == QStringLiteral("Ошибка приёма"));
+        CHECK(text(both, "speed") == QStringLiteral("—") && text(both, "frame") == QStringLiteral("—"));
+        both.window().close();
+        until([&] { return !both.window().isVisible(); });
+    }
     PanelRun second(1, {7}, file, first.port(), {}, [] { return InputTime{}; }, 0);
     second.start();
     until([&] { return second.window().transfers() > 0; });
     CHECK(!second.port() && second.httpPort());
     press(second, "screenButton");
+    cause(text(second, "sourceStatus"), udpError);
     const auto json = queryStatus(second);
     CHECK(json.value("connection") == QStringLiteral("input_error"));
     CHECK(json.value("readings").isNull() && json.value("accepted_frames").toInt(-1) == 0);
@@ -445,5 +753,9 @@ int main(int argc, char **argv)
     closeWithPending(dir.filePath(QStringLiteral("independent.db")), false, false, 8, true);
     jsonFields();
     panelStatus(dir.filePath(QStringLiteral("http.db")));
+    writeFailureBetweenTicks(dir.filePath(QStringLiteral("between.db")));
+    resumeAfterPause(dir.filePath(QStringLiteral("first-tick.db")), Trigger::tick, 1);
+    resumeAfterPause(dir.filePath(QStringLiteral("first-udp.db")), Trigger::ready, 1);
+    resumeAfterPause(dir.filePath(QStringLiteral("two-batches.db")), Trigger::tick, 33);
     occupiedPorts(dir.filePath(QStringLiteral("ports.db")));
 }

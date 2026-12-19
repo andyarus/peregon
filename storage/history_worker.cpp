@@ -17,12 +17,20 @@ HistoryWorker::~HistoryWorker()
 
 bool HistoryWorker::enqueue(const Event &event)
 {
-    std::lock_guard lock(mutex_);
-    if (!available_ || closing_ || writes_.size() >= capacity)
-        return false;
-    writes_.push_back(event);
-    ready_.notify_one();
-    return true;
+    bool accepted;
+    std::size_t depth;
+    {
+        std::lock_guard lock(mutex_);
+        accepted = available_ && !closing_ && writes_.size() < capacity;
+        if (accepted) {
+            writes_.push_back(event);
+            ready_.notify_one();
+        }
+        depth = writes_.size();
+    }
+    if (queue_.attempted)
+        queue_.attempted(event, depth, accepted);
+    return accepted;
 }
 
 void HistoryWorker::request(std::optional<HistoryRequest> request)
@@ -60,6 +68,7 @@ void HistoryWorker::run()
     bool preferRead = false;
     for (;;) {
         std::optional<Event> event;
+        std::size_t depth{};
         std::optional<HistoryRequest> request;
         {
             std::unique_lock lock(mutex_);
@@ -72,16 +81,21 @@ void HistoryWorker::run()
             } else {
                 event = writes_.front();
                 writes_.pop_front();
+                depth = writes_.size();
                 preferRead = true;
             }
         }
 
         if (event) {
+            if (queue_.taken)
+                queue_.taken(*event, depth);
             auto result = store.append(*event, observe_);
             QMetaObject::invokeMethod(this, [this, saved = *event, result] {
                 if (callbacks_.written)
                     callbacks_.written(saved, result);
             }, Qt::QueuedConnection);
+            if (queue_.replyPosted)
+                queue_.replyPosted(*event);
         } else {
             auto page = store.read(*request);
             QMetaObject::invokeMethod(this, [this, page = std::move(page)]() mutable {

@@ -7,6 +7,7 @@
 #include "status_server.hpp"
 
 #include <memory>
+#include <utility>
 
 // All callbacks into the trip model execute on the main thread.
 class PanelRun final {
@@ -16,6 +17,7 @@ public:
              Presentation::Clock clock = std::chrono::steady_clock::now,
              std::optional<quint16> httpPort = std::nullopt);
     void start();
+    void observeQueue(peregon::QueueObserver observer) { history_.observeQueue(std::move(observer)); }
     void onAccepted(std::function<void(std::uint32_t, peregon::InputTime)> observer)
     {
         model_.onAccepted(std::move(observer));
@@ -28,6 +30,10 @@ public:
     void onWrite(std::function<void(const peregon::Event &, bool)> observer)
     {
         history_.observedWrite = std::move(observer);
+    }
+    void onRead(std::function<void(const peregon::HistoryRequest &)> observer)
+    {
+        history_.observedRead = std::move(observer);
     }
     Presentation &window() { return window_; }
     const peregon::StatusServer *httpServer() const { return http_.get(); }

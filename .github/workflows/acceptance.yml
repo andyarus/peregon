@@ -1,0 +1,75 @@
+name: Acceptance
+
+on:
+  pull_request:
+    branches: [trunk]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.event.pull_request.title, '[demo] [accept] '))
+    name: Release / ${{ matrix.os }} / ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        group: [instruments, history, services]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      GROUP: ${{ matrix.group }}
+      QT_FONT_DPI: '96'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.8.3'
+      - name: Linux test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth python3-xlib python3-psutil \
+            libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-keysyms1 \
+            libxcb-image0 libxcb-render-util0
+      - name: Windows test dependencies
+        if: runner.os == 'Windows'
+        run: 'python -m pip install --only-binary=:all: --no-deps psutil==7.2.2'
+      - name: Linux Release on Xvfb
+        if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: xcb
+        run: |
+          extra=()
+          if [[ "$GROUP" == services ]]; then extra+=(--scenarios); fi
+          xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp -dpi 96" \
+            /usr/bin/python3 tools/accept_release.py "$GROUP" "$RUNNER_TEMP/evidence" "${extra[@]}"
+      - name: Windows Release offscreen
+        if: runner.os == 'Windows'
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python tools/accept_release.py "$env:GROUP" "$env:RUNNER_TEMP/evidence"
+      - name: Save observations including failed checks
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: accept-${{ github.sha }}-${{ matrix.os }}-${{ matrix.group }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/evidence/*.log
+            ${{ runner.temp }}/evidence/report.json
+            ${{ runner.temp }}/evidence/layout/*.png
+            ${{ runner.temp }}/evidence/layout/*.json
+            ${{ runner.temp }}/evidence/scenarios/results.json
+            ${{ runner.temp }}/evidence/scenarios/*/*.jsonl
+            ${{ runner.temp }}/evidence/scenarios/*/panel.log
+          if-no-files-found: error
+          retention-days: 7

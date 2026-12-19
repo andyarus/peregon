@@ -5,12 +5,18 @@
 #include <QDeadlineTimer>
 #include <QFont>
 #include <QGuiApplication>
+#include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJSValue>
 #include <QQuickItem>
+#include <QSemaphore>
 #include <QSGRendererInterface>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
+#include <QUdpSocket>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <array>
@@ -164,12 +170,24 @@ std::vector<peregon::Event> checkDisk(const QString &file, const Trace &trace,
     do {
         const auto page = store.read({1, 1, before});
         require(page.error.empty(), "Cannot read events");
-        for (const auto &row : page.rows)
+        for (const auto &row : page.rows) {
+            if (mode == Mode::history) {
+                const auto expected = 121 - int(rows.size());
+                require(row.id == expected && expected > 0, "Missing, extra or repeated SQLite id");
+                if (expected < 120)
+                    require(row.event.run_id == peregon::RunId{2} && row.event.sequence == unsigned(expected),
+                            "Original history changed");
+            }
             rows.push_back(row.event);
+        }
         if (page.rows.size() < peregon::history_page_size)
             break;
         before = page.rows.back().id;
     } while (rows.size() <= 10000);
+    if (mode == Mode::history) {
+        require(rows.size() == 121, "History does not contain exactly 121 rows");
+        rows.resize(2); // Check this run's connection and speed alarm below.
+    }
     std::reverse(rows.begin(), rows.end());
     std::size_t index = 0;
     const auto event = [&](unsigned n, peregon::EventType type) {
@@ -330,6 +348,230 @@ void stopPanel(PanelRun &run)
     require(!run.window().isVisible(), "Unfinished shutdown or unsaved records");
 }
 
+void seedHistory(const QString &file)
+{
+    peregon::HistoryStore store;
+    require(store.open(file).isEmpty(), "Cannot create history");
+    for (unsigned id = 1; id < 120; ++id)
+        require(store.append(historySeed(id)).isEmpty(), "Cannot seed history");
+}
+
+QString historyKey(int id)
+{
+    // SQLite's monotonically increasing id differs from the per-run event sequence.
+    return id < 120 ? QStringLiteral("02000000-0000-0000-0000-000000000000/%1").arg(id)
+                    : QStringLiteral("01000000-0000-0000-0000-000000000000/%1").arg(id - 119);
+}
+
+void waitFor(auto ready, const char *message, int timeout = 3000)
+{
+    QDeadlineTimer deadline(timeout);
+    while (!ready() && !deadline.hasExpired())
+        QTest::qWait(2);
+    require(ready(), message);
+}
+
+// Actions enter through the visible window. Wait for a real transfer before
+// using the new hit-test geometry, especially after scrolling to the last row.
+struct HistoryProbe {
+    PanelRun &run;
+    QQuickItem *root;
+    std::vector<peregon::HistoryRequest> requests;
+    std::vector<peregon::Event> queued, saved;
+    Time submitted{}, returned{}, dayShown{}, confirmed{}, secondPage{};
+    bool invalidRead{};
+    std::uint64_t previousTransfer{};
+    QString visiblePage;
+    bool monitoring{};
+
+    void observeImage(Time at, int n, bool day)
+    {
+        visiblePage = root->property("historyPage").toString();
+        if (!monitoring)
+            return;
+        if (day && dayShown == Time{})
+            dayShown = at;
+        if (confirmed == Time{}) {
+            const auto *label = root->findChild<QQuickItem *>(QStringLiteral("historyStatus"));
+            invalidRead |= !label || !label->isVisible()
+                || label->property("text") != QStringLiteral("Чтение истории…")
+                || visiblePage != QString::number(requests[1].number)
+                || root->property("selectedIndex").toInt() != 49 || n < 301;
+        }
+        if (visiblePage == QString::number(requests[2].number) && secondPage == Time{})
+            secondPage = at;
+    }
+
+    explicit HistoryProbe(PanelRun &panel) : run(panel), root(run.window().scene().rootObject())
+    {
+        run.onRead([this](const auto &request) {
+            submitted = Clock::now();
+            invalidRead |= QThread::currentThread() != root->thread();
+            requests.push_back(request);
+        });
+        run.onWrite([this](const auto &event, bool committed) {
+            (committed ? saved : queued).push_back(event);
+            if (committed && saved.size() == 2)
+                confirmed = Clock::now();
+        });
+    }
+
+    QQuickItem *item(const char *name) const
+    {
+        auto *result = root->findChild<QQuickItem *>(QString::fromLatin1(name));
+        require(result && result->isVisible(), "Missing history control");
+        return result;
+    }
+
+    void transfer() const
+    {
+        waitFor([&] { return run.window().transfers() > previousTransfer; }, "No response to history action");
+    }
+
+    void click(const char *name, bool enabled = true)
+    {
+        auto *target = item(name);
+        require(target->isEnabled() == enabled, "Wrong history control state");
+        const auto point = target->mapToScene(target->boundingRect().center()).toPoint();
+        previousTransfer = run.window().transfers();
+        QTest::mouseClick(&run.window(), Qt::LeftButton, Qt::NoModifier, point);
+    }
+
+    void request(const char *name, std::optional<std::int64_t> before)
+    {
+        const auto previous = requests.size();
+        click(name);
+        returned = Clock::now();
+        require(!invalidRead && requests.size() == previous + 1 && requests.back().before == before,
+                "Read not handed off on main thread with expected boundary");
+    }
+
+    void rows(int first, int last) const
+    {
+        const auto value = root->property("historyRows");
+        const auto list = value.metaType() == QMetaType::fromType<QJSValue>()
+            ? value.value<QJSValue>().toVariant().toList() : value.toList();
+        require(root->property("historyOpen").toBool() && list.size() == first - last + 1,
+                "Wrong history page length");
+        for (const auto &entry : list)
+            require(entry.toMap().value("key").toString() == historyKey(first--),
+                    "Wrong key, repeated or skipped row on history page");
+    }
+
+    void page(int first, int last, bool selected = true) const
+    {
+        const auto page = QString::number(requests.back().number);
+        waitFor([&] { return visiblePage == page; }, "Missing history page", 8000);
+        rows(first, last);
+        const bool end = last == 1;
+        require(item("historyNext")->isEnabled() != end &&
+                item("historyStatus")->property("text") == (end ? QStringLiteral("Конец истории")
+                                                                 : QStringLiteral("На странице: 50")),
+                "Incorrect page end or pending status");
+        if (selected) {
+            const int index = first >= 71 && last <= 71 ? first - 71 : -1;
+            require(item("cardKey")->property("text") == historyKey(71)
+                    && root->property("selectedIndex").toInt() == index, "Wrong history selection");
+            if (index < 0)
+                require(item("outside")->property("text") == QStringLiteral("Вне страницы"),
+                        "Missing off-page marker");
+        }
+    }
+
+    QPoint scrollToLast()
+    {
+        auto *list = item("listGesture");
+        const auto point = list->mapToScene({20, list->height() - 15}).toPoint();
+        auto &window = run.window();
+        QWheelEvent wheel(point, window.mapToGlobal(point), {0, -4096}, {0, -120},
+                          Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        previousTransfer = window.transfers();
+        QCoreApplication::sendEvent(&window, &wheel);
+        transfer();
+        return point;
+    }
+
+    void open()
+    {
+        waitFor([&] { return saved.size() == 1; }, "Connection did not commit");
+        click("screenButton");
+        transfer();
+        request("historySource", {});
+        page(120, 71, false);
+        const auto point = scrollToLast();
+        previousTransfer = run.window().transfers();
+        QTest::mouseClick(&run.window(), Qt::LeftButton, Qt::NoModifier, point);
+        transfer();
+        require(item("cardKey")->property("text") == historyKey(71)
+                && root->property("selectedIndex").toInt() == 49, "Last row did not select 71");
+        request("historyRefresh", {});
+        page(120, 71);
+        const auto last = scrollToLast();
+        bool highlighted = false;
+        for (auto *row : item("journal")->childItems()) {
+            if (row->isVisible() && row->property("selected").toBool()
+                && row->mapRectToScene(row->boundingRect()).contains(last))
+                highlighted = row->property("itemIndex").toInt() == 49;
+        }
+        require(highlighted, "Selection 71 lost after refreshing the same page");
+    }
+
+    void pending() const
+    {
+        rows(120, 71);
+        require(item("historyStatus")->property("text") == QStringLiteral("Чтение истории…")
+                && !item("historyNext")->isEnabled() && item("cardKey")->property("text") == historyKey(71)
+                && item("speedAlarm")->property("text").toString().startsWith('!'),
+                "Pending read, selection or speed alarm disappeared");
+    }
+
+    void readDuringWrite(Time inserted)
+    {
+        request("historyNext", 71);
+        monitoring = true;
+        const auto handoff = submitted, back = returned;
+        require(inserted <= handoff && handoff <= back && back - inserted <= 500ms,
+                "Read action missed first 500 ms of write");
+        transfer();
+        pending();
+        click("themeButton");
+        transfer();
+        pending();
+        require(root->property("dayTheme").toBool(), "Theme did not change during read");
+        page(70, 21);
+        monitoring = false;
+        require(confirmed != Time{} && requests.size() == 3, "Page arrived without commit or extra reads");
+        request("historyNext", 21);
+        page(20, 1);
+        request("historyRefresh", {});
+        page(121, 72);
+        request("historyNext", 72);
+        page(71, 22);
+        require(requests.size() == 6, "Unexpected page request count");
+        std::printf("history,action_us=%lld,returned_us=%lld,day_us=%lld,ack_us=%lld,page_us=%lld,"
+                    "boundary=71,selected=71,pages=120-71/70-21/20-1/121-72/71-22\n",
+                    micros(handoff, inserted), micros(back, inserted), micros(dayShown, inserted),
+                    micros(confirmed, inserted), micros(secondPage, inserted));
+    }
+
+    void checkOverlap(const Trace &trace, const std::vector<Reply> &replies) const
+    {
+        require(!invalidRead && dayShown != Time{} && dayShown < trace.released
+                && trace.released <= confirmed && confirmed <= secondPage,
+                "History read, theme change and commit in wrong order");
+        const auto images = std::count_if(trace.shown.begin(), trace.shown.end(), [&](const auto &shown) {
+            const auto [at, n] = shown;
+            return n > 301 && trace.accepted[n] >= dayShown && at < trace.released;
+        });
+        const auto exchanges = std::count_if(replies.begin(), replies.end(), [&](const Reply &reply) {
+            return reply.started >= dayShown && reply.finished < trace.released;
+        });
+        require(images && exchanges, "No updated image or HTTP reply during pending read");
+        std::printf("history,inside_images=%lld,inside_http=%lld\n",
+                    static_cast<long long>(images), static_cast<long long>(exchanges));
+    }
+};
+
 void runMinute(Mode mode, QSize size = {1280, 720})
 {
     DisplaySamples samples(mode, size);
@@ -337,10 +579,19 @@ void runMinute(Mode mode, QSize size = {1280, 720})
     require(dir.isValid(), "Cannot create isolated directory");
     const auto file = dir.filePath(QStringLiteral("bench.sqlite"));
     Trace trace;
+    const bool reading = mode == Mode::history;
+    const bool card = connectionCard(mode, size);
+    if (reading)
+        seedHistory(file);
+    std::optional<HistoryProbe> history;
+    std::promise<Time> inserted;
+    auto delay = inserted.get_future();
     PanelRun run(1, {1}, file, 0, [&](peregon::WriteStep step) {
         if (step == peregon::WriteStep::inserted && ++trace.inserts == 2 && mode != Mode::baseline) {
             trace.blocked = Clock::now();
-            std::this_thread::sleep_for(5s);
+            if (reading)
+                inserted.set_value(trace.blocked);
+            std::this_thread::sleep_until(trace.blocked + 5s);
             trace.released = Clock::now();
         }
         if (step == peregon::WriteStep::committed)
@@ -350,22 +601,34 @@ void runMinute(Mode mode, QSize size = {1280, 720})
     observe(run, trace, mode != Mode::baseline);
     Time measureFrom = Time::max();
     run.window().transferred = [&](Time at, const QImage &pixels) {
-        if (mode == Mode::dynamic && at >= measureFrom && at <= measureFrom + 60s
-            && !samples.cardMatches(pixels))
+        const bool day = reading && run.window().scene().rootObject()->property("dayTheme").toBool();
+        const auto n = samples.recognize(pixels, day);
+        if ((card || reading) && at >= measureFrom && !samples.cardMatches(pixels, day))
             trace.missingCard = true;
-        trace.shown.emplace_back(at, samples.recognize(pixels));
+        if (history)
+            history->observeImage(at, n, day);
+        trace.shown.emplace_back(at, n);
     };
     startPanel(run, size, mode != Mode::baseline);
+    if (reading)
+        history.emplace(run);
     const auto begin = Clock::now() + 10500ms;
     measureFrom = begin;
     auto sender = std::async(std::launch::async, transmit, run.port(), begin, mode);
     std::future<std::vector<Reply>> client;
     if (mode != Mode::baseline)
         client = std::async(std::launch::async, pollStatus, run.httpPort(), begin, 1200);
+    if (history) {
+        history->open();
+        require(Clock::now() < begin, "History was not ready before measurement");
+        waitFor([&] { return delay.wait_for(0ms) == std::future_status::ready; },
+                "No delayed speed alarm", 35000);
+        history->readDuringWrite(delay.get());
+    }
     bool selected = false;
     while (Clock::now() < begin + 60100ms) {
         QTest::qWait(2);
-        if (mode == Mode::dynamic && !selected && trace.accepted[10] != Time{}) {
+        if (card && !selected && trace.accepted[10] != Time{}) {
             auto *root = run.window().scene().rootObject();
             auto *overview = root->findChild<QQuickItem *>(QStringLiteral("overviewGesture"));
             require(overview, "No overview");
@@ -373,23 +636,145 @@ void runMinute(Mode mode, QSize size = {1280, 720})
                               overview->mapToScene({30, 20}).toPoint());
             selected = true;
         }
-        if (mode == Mode::dynamic && Clock::now() >= begin) {
+        if (card && Clock::now() >= begin) {
             auto *label = run.window().scene().rootObject()->findChild<QQuickItem *>(QStringLiteral("cardTitle"));
             require(label && label->isVisible() && label->property("text") == QStringLiteral("Подключение"),
                     "Missing warm-up card");
         }
     }
     stopPanel(run);
-    require(!trace.missingCard, "Connection card not shown during dynamic series");
+    require(!trace.missingCard, "Expected event card missing on a measured transfer");
     const auto sent = sender.get();
     checkSeries(trace, sent, mode);
-    if (client.valid())
-        checkHttp(trace, client.get(), mode);
-    checkDisk(file, trace, mode);
+    if (client.valid()) {
+        const auto replies = client.get();
+        checkHttp(trace, replies, mode);
+        if (history)
+            history->checkOverlap(trace, replies);
+    }
+    const auto disk = checkDisk(file, trace, mode);
+    if (history) {
+        require(history->queued.size() == 2 && history->saved.size() == 2
+                && history->saved[1].run_id == disk[1].run_id
+                && history->saved[1].sequence == 2 && history->saved[1].frame_number == 301
+                && history->saved[1].type == peregon::EventType::speed_on, "Wrong history write confirmation");
+        std::printf("history,id=121,sequence=2,frame=301,committed=1\n");
+    }
     if (mode != Mode::baseline)
         std::printf("sqlite,run=01000000-0000-0000-0000-000000000000,sequence=2,frame=301,"
                     "begin_us=%lld,end_us=%lld,committed=1\n",
                     micros(trace.blocked, sent[100].started), micros(trace.released, sent[100].started));
+}
+
+enum class DuringRead { repeat, refresh, closeJournal, leaveBriefly, leaveUntilReply, quit };
+
+// These short probes use a paused trip clock to isolate navigation from loss
+// timeouts. The measured minute above always uses the real steady clock.
+void historyVariation(DuringRead action)
+{
+    QTemporaryDir dir;
+    require(dir.isValid(), "Cannot create read-cancellation directory");
+    const auto file = dir.filePath(QStringLiteral("history.sqlite"));
+    seedHistory(file);
+    QSemaphore inserted, release;
+    int writes{};
+    PanelRun run(1, {1}, file, 0, [&](peregon::WriteStep step) {
+        if (step == peregon::WriteStep::inserted && ++writes == 2) {
+            inserted.release();
+            return release.tryAcquire(1, 10000);
+        }
+        return true;
+    }, [] { return Time{}; });
+    startPanel(run, {1280, 720}, false);
+    HistoryProbe history(run);
+    run.window().transferred = [&](Time at, const QImage &) { history.observeImage(at, 0, false); };
+    QUdpSocket sender;
+    const auto send = [&](const char *hex) {
+        const auto bytes = QByteArray::fromHex(hex);
+        require(sender.writeDatagram(bytes, QHostAddress::LocalHost, run.port()) == bytes.size(),
+                "Cannot send history trigger");
+    };
+    send("50470100000000010226003c000002080c1c001e0001f684"); // 55.0/60
+    history.open();
+    send("50470100000000020262003c000002080c1c001e00014adc"); // 61.0/60
+    waitFor([&] { return inserted.available() > 0; }, "Speed alarm did not reach SQLite");
+    history.request("historyNext", 71);
+    history.transfer();
+    history.pending();
+    if (action == DuringRead::repeat) {
+        history.click("historyNext", false);
+        history.pending();
+        require(history.requests.size() == 3, "Repeated click started a second read");
+    } else if (action == DuringRead::refresh) {
+        history.request("historyRefresh", {});
+        history.pending();
+    } else if (action == DuringRead::closeJournal) {
+        history.click("toggleJournal");
+        history.transfer();
+    } else if (action == DuringRead::quit) {
+        send("5047010000000003024e003c000002080c1c001e0001c7bf"); // 59.0/60
+        waitFor([&] { return history.queued.size() == 3; }, "Speed-off event not queued");
+        require(history.queued.back().type == peregon::EventType::speed_off, "Wrong pending event");
+        run.window().close();
+        require(!run.port() && run.window().isVisible() && history.saved.size() == 1
+                && !history.root->property("historyOpen").toBool(), "Quit did not cancel pending read");
+        release.release();
+        waitFor([&] { return !run.window().isVisible(); }, "Waiting for page blocked exit", 10000);
+        require(history.queued.size() == 3 && history.saved.size() == 3
+                && history.saved[1].type == peregon::EventType::speed_on
+                && history.saved[2].type == peregon::EventType::speed_off, "Unfinished writes at shutdown");
+        peregon::HistoryStore reader;
+        require(reader.open(file).isEmpty(), "Cannot reopen shutdown history");
+        const auto page = reader.read({1, 1, {}});
+        require(page.error.empty() && page.rows.size() == 50 && page.rows[0].id == 122
+                && page.rows[0].event.type == peregon::EventType::speed_off && page.rows[1].id == 121
+                && page.rows[1].event.type == peregon::EventType::speed_on, "Wrong order on disk at exit");
+        return;
+    } else {
+        history.click("screenButton");
+        history.transfer();
+        require(!history.root->property("diagnostics").toBool(), "Could not leave diagnostics");
+        if (action == DuringRead::leaveBriefly) {
+            history.click("screenButton");
+            history.transfer();
+            history.pending();
+        }
+    }
+    release.release();
+    waitFor([&] { return history.saved.size() == 2; }, "Alarm did not commit");
+    if (action == DuringRead::leaveUntilReply) {
+        waitFor([&] { return history.visiblePage == QString::number(history.requests.back().number); },
+                "Hidden history did not receive current page");
+        require(!history.root->property("diagnostics").toBool(), "Hidden reply reopened diagnostics");
+        history.click("screenButton");
+        history.transfer();
+    }
+    if (action == DuringRead::closeJournal) {
+        require(!history.root->property("journalOpen").toBool()
+                && !history.root->property("historyOpen").toBool(), "Journal reopened after close");
+        history.click("toggleJournal");
+        history.transfer();
+        history.request("historySource", {});
+    }
+    if (action == DuringRead::refresh || action == DuringRead::closeJournal) {
+        const bool selected = action == DuringRead::refresh;
+        history.page(121, 72, selected);
+        history.request("historyNext", 72);
+        history.page(71, 22, selected);
+    } else {
+        history.page(70, 21);
+        history.request("historyNext", 21);
+        history.page(20, 1);
+    }
+    stopPanel(run);
+}
+
+void historyVariations()
+{
+    using enum DuringRead;
+    for (auto action : {repeat, refresh, closeJournal, leaveBriefly, leaveUntilReply, quit})
+        historyVariation(action);
+    std::printf("history,pending=repeat/refresh/close/return-before/return-after/quit\n");
 }
 
 struct Outage {
@@ -600,6 +985,13 @@ int main(int argc, char **argv)
             DisplaySamples outages(Mode::outage, {1280, 720}, outageFrames);
         } else if (mode == "baseline")
             runMinute(Mode::baseline);
+        else if (mode == "baseline-small")
+            runMinute(Mode::baseline, {1024, 768});
+        else if (mode == "history") {
+            runMinute(Mode::history);
+            historyVariations();
+        } else if (mode == "history-small")
+            runMinute(Mode::history, {1024, 768});
         else if (mode == "load")
             runMinute(Mode::load);
         else if (mode == "dynamic")
@@ -612,7 +1004,7 @@ int main(int argc, char **argv)
         } else if (mode == "outages" || mode == "outages-load")
             runOutages(mode == "outages-load");
         else
-            throw std::runtime_error("Use calibrate, baseline, load, dynamic, dynamic-small, outage-check, outages or outages-load");
+            throw std::runtime_error("Use calibrate, baseline, baseline-small, load, dynamic, dynamic-small, history, history-small, outage-check, outages or outages-load");
     } catch (const std::exception &error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

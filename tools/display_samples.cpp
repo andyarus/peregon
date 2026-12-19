@@ -15,6 +15,19 @@
 
 namespace measure {
 
+peregon::Event historySeed(unsigned id)
+{
+    using enum peregon::EventType;
+    const bool open = id % 2 == 0;
+    return {{2}, id, 2, peregon::UtcTime{} + std::chrono::milliseconds(id), id,
+            id == 1 ? connected : open ? doors_on : doors_off, peregon::FrameFacts{720, 80, open}};
+}
+
+bool connectionCard(Mode mode, QSize size)
+{
+    return mode == Mode::dynamic || (mode == Mode::baseline && size == QSize(1024, 768));
+}
+
 pg_frame expectedFrame(unsigned number, Mode mode)
 {
     pg_frame frame{number, 720, 80, 0, 100, 2800, 2300, 1, false};
@@ -40,7 +53,7 @@ pg_frame expectedFrame(unsigned number, Mode mode)
 
 namespace {
 
-// Compare visible strokes on the dark bench theme, never the unused byte
+// Compare visible strokes in each bench theme, never the unused byte
 // of a backing-store pixel. No dithering, so the age cutout cannot affect
 // neighboring glyphs. Drop row padding even for non-byte-aligned labels.
 QByteArray strokes(const QImage &image)
@@ -150,7 +163,11 @@ DisplaySamples::DisplaySamples(Mode mode, QSize size, unsigned last) : size_(siz
 {
     QQuickView reference;
     peregon::TripModel model(1, {1});
-    const PanelSourceStatus source{true, 45454, {}};
+    PanelSourceStatus source{true, 45454, {}};
+    if (mode == Mode::history)
+        source.storage.history = {{"available", true}, {"open", true}, {"generation", "1"},
+            {"page", "1"}, {"rows", QVariantList{peregon::eventCard(historySeed(71))}},
+            {"canNext", false}, {"end", true}, {"loading", false}, {"error", ""}};
     if (!load_panel(reference, model.snapshot(), {}, source))
         throw std::runtime_error("Cannot create reference scene");
     if (size != QSize(1280, 720) && size != QSize(1024, 768))
@@ -178,12 +195,14 @@ DisplaySamples::DisplaySamples(Mode mode, QSize size, unsigned last) : size_(siz
         }
         QCoreApplication::processEvents();
         const auto rendered = reference.grabWindow();
-        if (n) {
+        const auto verifyFrame = [&](const QImage &image) {
             checkReadings(reference, expectedFrame(n, mode));
             for (const auto name : {"status", "speed", "limit", "pressure", "voltage", "distance",
                                     "frame", "doors", "effort", "speedAlarm", "doorsAlarm"})
-                checkPixels(reference, rendered, regions, QString::fromLatin1(name));
-        }
+                checkPixels(reference, image, regions, QString::fromLatin1(name));
+        };
+        if (n)
+            verifyFrame(rendered);
         const auto key = signature(rendered, size_);
         if (key.isEmpty() || index_.contains(key))
             throw std::runtime_error("Missing or indistinguishable reference image");
@@ -202,15 +221,33 @@ DisplaySamples::DisplaySamples(Mode mode, QSize size, unsigned last) : size_(siz
                 throw std::runtime_error("Missing or indistinguishable loss image");
             index_.insert(lostKey, lostImage);
         }
-        if (n == 1 && mode == Mode::dynamic) {
+        if (mode == Mode::history && n >= 301) {
+            reference.rootObject()->setProperty("dayTheme", true);
+            const auto light = reference.grabWindow();
+            verifyFrame(light);
+            const auto dayKey = signature(light, size_);
+            if (dayKey.isEmpty() || dayKey == key || dayIndex_.contains(dayKey))
+                throw std::runtime_error("Missing or indistinguishable day image");
+            dayIndex_.insert(dayKey, int(n));
+            reference.rootObject()->setProperty("dayTheme", false);
+        }
+        if (n == 1 && (connectionCard(mode, size) || mode == Mode::history)) {
             update_panel(reference, model.snapshot(), {}, source, model.journal());
             auto *root = reference.rootObject();
-            const QVariant row = peregon::eventCard(model.journal().front());
+            const bool history = mode == Mode::history;
+            const QVariant row = peregon::eventCard(history ? historySeed(71) : model.journal().front());
+            if (history)
+                root->setProperty("diagnostics", true);
             if (!QMetaObject::invokeMethod(root, "selectRow", Qt::DirectConnection,
-                    Q_ARG(QVariant, row), Q_ARG(QVariant, QVariant(true))))
+                    Q_ARG(QVariant, row), Q_ARG(QVariant, QVariant(!history))))
                 throw std::runtime_error("Cannot open reference card");
             const auto image = reference.grabWindow();
-            verifyLabel(reference, "cardTitle", QStringLiteral("Подключение"));
+            verifyLabel(reference, "cardTitle", history ? QStringLiteral("Тревога дверей снята")
+                                                        : QStringLiteral("Подключение"));
+            if (history) {
+                verifyLabel(reference, "cardOrigin", QStringLiteral("История · На момент события · Копия при чтении"));
+                checkPixels(reference, image, regions, QStringLiteral("cardOrigin"));
+            }
             verifyLabel(reference, "cardKey", row.toMap().value("key").toString());
             for (const auto name : {"cardTitle", "cardKey"}) {
                 checkPixels(reference, image, regions, QString::fromLatin1(name));
@@ -220,24 +257,34 @@ DisplaySamples::DisplaySamples(Mode mode, QSize size, unsigned last) : size_(siz
             if (heading_.isEmpty() || !image.rect().contains(heading_))
                 throw std::runtime_error("Clipped reference card");
             card_ = image.copy(heading_).convertToFormat(QImage::Format_RGB32);
+            if (history) {
+                root->setProperty("dayTheme", true);
+                const auto light = reference.grabWindow();
+                for (const auto name : {"cardTitle", "cardKey", "cardOrigin"})
+                    checkPixels(reference, light, regions, QString::fromLatin1(name));
+                dayCard_ = light.copy(heading_).convertToFormat(QImage::Format_RGB32);
+                root->setProperty("dayTheme", false);
+            }
         }
     }
 }
 
-bool DisplaySamples::cardMatches(const QImage &pixels) const
+bool DisplaySamples::cardMatches(const QImage &pixels, bool day) const
 {
-    return !card_.isNull() && pixels.copy(heading_).convertToFormat(QImage::Format_RGB32) == card_;
+    const auto &expected = day ? dayCard_ : card_;
+    return !expected.isNull() && pixels.copy(heading_).convertToFormat(QImage::Format_RGB32) == expected;
 }
 
-int DisplaySamples::recognize(const QImage &pixels) const
+int DisplaySamples::recognize(const QImage &pixels, bool day) const
 {
     const auto key = signature(pixels, size_);
-    const int number = index_.value(key, -1);
+    const auto &index = day ? dayIndex_ : index_;
+    const int number = index.value(key, -1);
     if (number == -1 && !reported_) {
         reported_ = true;
         int closest = -1, first = -1, last = -1;
         qsizetype best = key.size() + 1;
-        for (auto it = index_.cbegin(); it != index_.cend(); ++it) {
+        for (auto it = index.cbegin(); it != index.cend(); ++it) {
             if (it.key().size() != key.size())
                 continue;
             qsizetype differences = 0;

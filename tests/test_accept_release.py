@@ -1,0 +1,71 @@
+"""Negative controls for the Release evidence collected in each job."""
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from tools.accept_release import commands, validate
+
+
+class Evidence(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.output = Path(directory.name)
+        self.log = self.output / "observations.log"
+
+    def check(self, name, data):
+        self.log.write_text(data)
+        validate(name, self.log, self.output)
+
+    def test_required_results(self):
+        for group, count in (("instruments", 5), ("history", 4), ("services", 8)):
+            cases = list(commands(group, self.output, self.output, True))
+            self.assertEqual(len({name for name, _, _ in cases}), count)
+            for name, _, _ in cases:
+                with self.subTest(case=name), self.assertRaises((OSError, ValueError)):
+                    self.check(name, "")
+
+    def test_minute_and_outages(self):
+        minute = "".join(f"frame,{i},0,0,0\n" for i in range(101, 701))
+        minute += "received=600 timely=600 held=50 received_held=50 timely_held=50 pairs=49\n"
+        self.check("load", minute)
+        with self.assertRaises(ValueError):
+            self.check("load", minute.replace("received=600", "received=0"))
+        with self.assertRaises(ValueError):
+            self.check("dynamic", minute.replace("pairs=49", "pairs=39"))
+        with self.assertRaises(ValueError):
+            self.check("baseline", minute.replace("frame,103,", "frame,104,"))
+        with self.assertRaises(ValueError):
+            self.check("history", minute)
+        outages = "".join(f"outage,{i},0\n" for i in range(1, 11)) + "outages=10 worst_us=1500000"
+        self.check("outages-load", outages)
+        with self.assertRaises(ValueError):
+            self.check("outages-load", outages.replace("outage,1,", "outage,2,"))
+
+    def test_services(self):
+        with self.assertRaises(ValueError):
+            self.check("ports", "default passed\ncustom passed\n")
+        with self.assertRaises(ValueError):
+            self.check("queue-rollback", "PASS queue rollback rows=258 unsaved=1")
+        summary = "PASS queue rollback rows=257 unsaved=2"
+        with self.assertRaises(ValueError):
+            self.check("queue-rollback", summary)
+        attempts = "".join(f"{n},{n+1},1,2,1,{int(n != 257)}\n" for n in range(259))
+        self.check("queue-rollback", attempts + summary)
+
+    def test_scenarios(self):
+        (self.output / "scenarios").mkdir()
+        path = self.output / "scenarios/results.json"
+        results = []
+        for name, steps, sent in (("demo", 600, 540), ("errors", 6, 6), ("disconnect", 50, 20),
+                                  ("trip", 60, 60), ("overspeed", 50, 50), ("doors", 50, 50)):
+            for _ in range(2):
+                results.append(dict(scenario=name, steps=steps, sent=sent, session=1001 + len(results)))
+        path.write_text(json.dumps(results))
+        self.check("scenarios", "")
+        results[1]["session"] = results[0]["session"]
+        path.write_text(json.dumps(results))
+        with self.assertRaises(ValueError):
+            self.check("scenarios", "")

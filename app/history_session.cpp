@@ -97,6 +97,8 @@ void HistorySession::historyAction(const QString &action)
             return;
     }
     worker_.request(request);
+    if (request && observedRead)
+        observedRead(*request);
     updateView();
     emit viewChanged();
 }

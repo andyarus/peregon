@@ -4,6 +4,7 @@
 #include <QCoreApplication>
 #include <QQuickItem>
 
+#include <cstdio>
 #include <utility>
 
 PanelRun::PanelRun(std::uint16_t session, peregon::RunId run, QString file, quint16 port,
@@ -92,6 +93,10 @@ void PanelRun::openInput()
         source_->onReady(*loop_, [this] { loop_->notify(); });
     }
     window_.show();
+    if (qEnvironmentVariableIsSet("PEREGON_TRACE_BIND")) {
+        std::fprintf(stderr, "PG-READY udp=%u http=%u\n", unsigned(port()), unsigned(httpPort_));
+        std::fflush(stderr);
+    }
 }
 
 void PanelRun::publish(bool updateView)

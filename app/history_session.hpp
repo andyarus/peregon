@@ -7,6 +7,7 @@
 #include <QVariantMap>
 
 #include <functional>
+#include <utility>
 
 // Owns the history view and accounting on the main thread. All SQL stays on the worker.
 class HistorySession final : public QObject {
@@ -14,11 +15,14 @@ class HistorySession final : public QObject {
 public:
     explicit HistorySession(QString file, peregon::WriteObserver observe = {});
     void start();
+    void observeQueue(peregon::QueueObserver observer) { worker_.observeQueue(std::move(observer)); }
     void record(const peregon::Event &);
     void shutdown();
     const StorageStatus &status() const { return status_; }
     // Main-thread observation after a successful enqueue (false) or write reply (true).
     std::function<void(const peregon::Event &, bool)> observedWrite;
+    // After handing a page request to the worker, on the same main thread.
+    std::function<void(const peregon::HistoryRequest &)> observedRead;
 
 public slots:
     void historyAction(const QString &action);

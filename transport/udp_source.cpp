@@ -11,6 +11,7 @@
 
 #include <QNetworkProxy>
 
+#include <cstdio>
 #include <utility>
 
 namespace peregon {
@@ -52,10 +53,17 @@ bool verifiedBinding(qintptr descriptor, quint16 port)
 UdpSource::UdpSource(quint16 port, std::function<InputTime()> now)
 {
     socket_->setProxy(QNetworkProxy::NoProxy);
+    const QHostAddress address(QHostAddress::LocalHost);
+    constexpr auto flags = QAbstractSocket::DontShareAddress;
+    if (qEnvironmentVariableIsSet("PEREGON_TRACE_BIND")) {
+        std::fprintf(stderr, "PG-BIND address=%s port=%u flags=%u\n",
+                     address.toString().toLatin1().constData(), unsigned(port), unsigned(flags));
+        std::fflush(stderr);
+    }
     // The OS can enqueue packets before Qt returns from bind. Use the
     // earliest possible opening time, and retain it only on success.
     const auto opening = now();
-    if (!socket_->bind(QHostAddress::LocalHost, port, QAbstractSocket::DontShareAddress)) {
+    if (!socket_->bind(address, port, flags)) {
         error_ = socket_->errorString();
         socket_.reset();
         return;

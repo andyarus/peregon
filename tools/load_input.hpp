@@ -12,7 +12,7 @@ namespace measure {
 
 using Clock = std::chrono::steady_clock;
 using Time = Clock::time_point;
-enum class Mode { baseline, load, dynamic, outage };
+enum class Mode { baseline, load, dynamic, history, outage };
 inline constexpr unsigned outageFrames = 28;
 inline constexpr int lostImage = -2;
 

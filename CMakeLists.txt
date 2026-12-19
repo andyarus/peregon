@@ -51,6 +51,10 @@ if(BUILD_TESTING)
     target_link_libraries(dispatcher_test PRIVATE peregon_input)
     add_test(NAME input.dispatcher COMMAND dispatcher_test)
 
+    add_executable(source_fields_test tests/source_fields_test.cpp)
+    target_link_libraries(source_fields_test PRIVATE peregon_input)
+    add_test(NAME input.fields COMMAND source_fields_test)
+
     add_test(
         NAME simulator.protocol
         COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests -p test_simulator.py
@@ -124,6 +128,24 @@ if(PEREGON_WITH_QT)
         add_executable(input_loop_test tests/input_loop_test.cpp)
         target_link_libraries(input_loop_test PRIVATE peregon_input_loop peregon_udp)
         add_test(NAME input.loop COMMAND input_loop_test)
+
+        # Stage A uses the same panel without PanelRun's HTTP, storage and UDP wiring.
+        add_library(source_panel_fixture OBJECT app/panel.cpp app/event_card.cpp
+            app/presentation.cpp app/status_json.cpp)
+        target_include_directories(source_panel_fixture PUBLIC app)
+        target_link_libraries(source_panel_fixture PUBLIC peregon_input_loop Qt6::Quick)
+        qt_add_resources(source_panel_fixture source_panel PREFIX "/" FILES qml/Main.qml)
+        foreach(target IN ITEMS source_direct_test source_udp_test)
+            add_executable(${target} tests/source_acceptance_test.cpp)
+            target_link_libraries(${target} PRIVATE source_panel_fixture Qt6::Test)
+        endforeach()
+        target_compile_definitions(source_udp_test PRIVATE TEST_UDP)
+        target_link_libraries(source_udp_test PRIVATE peregon_udp)
+        add_test(NAME input.acceptance
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_sources.py
+                    $<TARGET_FILE:source_direct_test> $<TARGET_FILE:source_udp_test>)
+        set_tests_properties(input.acceptance PROPERTIES TIMEOUT 60
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=1")
         set_tests_properties(input.udp input.loop PROPERTIES TIMEOUT 30)
 
         add_executable(card_test tests/card_test.cpp app/event_card.cpp)
@@ -150,6 +172,9 @@ if(PEREGON_WITH_QT)
         add_executable(panel_history_test tests/panel_history_test.cpp)
         target_link_libraries(panel_history_test PRIVATE peregon_panel Qt6::Test)
         add_test(NAME panel.history COMMAND panel_history_test)
+
+        add_executable(queue_acceptance_test tests/queue_acceptance_test.cpp)
+        target_link_libraries(queue_acceptance_test PRIVATE peregon_panel Qt6::Test)
         set_tests_properties(panel.startup PROPERTIES TIMEOUT 30)
         set_tests_properties(panel.history PROPERTIES TIMEOUT 60)
         set_tests_properties(panel.startup panel.history PROPERTIES
@@ -157,7 +182,7 @@ if(PEREGON_WITH_QT)
         if(WIN32)
             # Qt offscreen on Windows uses FreeType with a separate font directory.
             file(TO_CMAKE_PATH "$ENV{SystemRoot}/Fonts" system_fonts)
-            set_property(TEST panel.startup panel.history panel.layout probe.calibration probe.outage
+            set_property(TEST input.acceptance panel.startup panel.history panel.layout probe.calibration probe.outage
                 APPEND PROPERTY ENVIRONMENT "QT_QPA_FONTDIR=${system_fonts}")
         endif()
     endif()

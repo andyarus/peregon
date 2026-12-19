@@ -8,6 +8,182 @@ Rectangle {
     property bool diagnostics: false
     readonly property bool effectiveLive: snapshot.live
 
+    property var rows: []
+    property var selection: null
+    property bool trackTransfers: false
+    property var presented: null
+    // Keep the immutable rows and geometry belonging to the visible pixels.
+    // Publishing a later snapshot does not change this hit test.
+    function framePresented() {
+        const area = diagnostics ? listGesture : overviewGesture
+        const origin = area.mapToItem(window, 0, 0)
+        presented = { rows: rows, offset: offset, generation: viewGeneration,
+                      enabled: area.visible, left: origin.x, top: origin.y,
+                      width: area.width, height: area.height }
+    }
+    property bool journalOpen: true
+    property int viewGeneration: 0
+    property real offset: 0
+    readonly property int rowHeight: 52
+    readonly property int selectedIndex: findKey(rows, selection ? selection.key : "")
+    readonly property real lastOffset: Math.max(0, rows.length * rowHeight - journal.height)
+    readonly property bool outside: selection !== null && selectedIndex < 0
+    onDiagnosticsChanged: viewGeneration++
+    onJournalOpenChanged: {
+        viewGeneration++
+        if (!journalOpen) {
+            closeCard()
+            offset = 0
+        }
+    }
+    function findKey(collection, key) {
+        if (key.length) {
+            for (let i = 0; i < collection.length; ++i)
+                if (collection[i].key === key) return i
+        }
+        return -1
+    }
+    function limitScroll(value) {
+        return Math.max(0, Math.min(lastOffset, value))
+    }
+    function updateJournal(incoming) {
+        if (rows.length === incoming.length &&
+            (!incoming.length || rows[0].key === incoming[0].key)) return
+        const first = Math.floor(offset / rowHeight)
+        const last = Math.min(rows.length, Math.ceil((offset + journal.height) / rowHeight))
+        let next = 0
+        if (selection || offset > 0) {
+            const chosen = selectedIndex
+            let i = (chosen >= first && chosen < last) ? chosen : first
+            let position = i < last ? findKey(incoming, rows[i].key) : -1
+            if (position < 0) {
+                for (i = first; i < last; ++i) {
+                    position = findKey(incoming, rows[i].key)
+                    if (position >= 0) break
+                }
+            }
+            if (position >= 0) next = offset + (position - i) * rowHeight
+        }
+        rows = Array.from(incoming, row => Object.assign({}, row))
+        offset = limitScroll(next)
+    }
+    onSnapshotChanged: {
+        if (snapshot && snapshot.events && rows !== undefined)
+            updateJournal(snapshot.events)
+    }
+    Component.onCompleted: updateJournal(snapshot.events)
+    function closeCard() {
+        selection = null
+        cardText.scrollY = 0
+    }
+    function selectRow(row, overview) {
+        if (!row) return
+        const position = findKey(rows, row.key)
+        if (position < 0 && !trackTransfers) return
+        journalOpen = true
+        selection = Object.assign({}, row)
+        cardText.scrollY = 0
+        if (overview) {
+            diagnostics = true
+            offset = limitScroll(position * rowHeight)
+        }
+    }
+
+    component ScrollPane: Item {
+        id: pane
+        default property alias contents: sheet.data
+        property real scrollY: 0
+        required property real extent
+        readonly property real maxY: Math.max(0, extent - height)
+        function moveTo(y) { scrollY = Math.max(0, Math.min(maxY, y)) }
+        readonly property real displayedY: Math.min(maxY, scrollY)
+        clip: true
+        Item { id: sheet; y: -pane.displayedY; width: pane.width - 10; height: pane.extent }
+        Rectangle {
+            visible: pane.maxY > 0
+            width: 4; radius: 2; color: window.mutedColor
+            x: parent.width - width
+            height: Math.max(10, pane.height * pane.height / Math.max(1, pane.extent))
+            y: (pane.height - height) * pane.displayedY / Math.max(1, pane.maxY)
+        }
+        MouseArea {
+            anchors.fill: parent
+            property real y0
+            property real at
+            onPressed: mouse => { y0 = mouse.y; at = pane.displayedY }
+            onPositionChanged: mouse => { if (pressed && pane.maxY > 0) pane.moveTo(at + y0 - mouse.y) }
+            onWheel: wheel => {
+                if (pane.maxY > 0) pane.moveTo(pane.displayedY - (wheel.pixelDelta.y || wheel.angleDelta.y / 3))
+            }
+        }
+    }
+
+    component RowGesture: MouseArea {
+        id: gesture
+        required property bool overview
+        property string pressedKey: ""
+        property int generation
+        property real startX
+        property real startY
+        property real lastY
+        property bool dragged
+        function at(x, y) {
+            let source = window.rows
+            let top = window.offset
+            let w = width
+            let h = height
+            if (window.trackTransfers) {
+                const frame = window.presented
+                if (!frame || !frame.enabled || frame.generation !== window.viewGeneration)
+                    return null
+                const point = mapToItem(window, x, y)
+                x = point.x - frame.left
+                y = point.y - frame.top
+                w = frame.width
+                h = frame.height
+                source = frame.rows
+                top = frame.offset
+            }
+            if (x < 0 || y < 0 || x >= w || y >= h) return null
+            if (overview) {
+                const pitch = (w + 18) / 4
+                if (x % pitch >= pitch - 18) return null
+                return source[Math.floor(x / pitch)] || null
+            }
+            if ((top + y) % window.rowHeight >= window.rowHeight - 2) return null
+            return source[Math.floor((top + y) / window.rowHeight)] || null
+        }
+        onPressed: mouse => {
+            const row = at(mouse.x, mouse.y)
+            pressedKey = row ? row.key : ""
+            generation = window.viewGeneration
+            startX = mouse.x
+            startY = mouse.y
+            lastY = mouse.y
+            dragged = false
+        }
+        onCanceled: pressedKey = ""
+        onPositionChanged: mouse => {
+            if (!pressed || generation !== window.viewGeneration) return
+            if (Math.abs(startY - mouse.y) > 4 || Math.abs(startX - mouse.x) > 4)
+                dragged = true
+            if (dragged && !overview) {
+                window.offset = window.limitScroll(window.offset + lastY - mouse.y)
+                lastY = mouse.y
+            }
+        }
+        onReleased: mouse => {
+            const row = at(mouse.x, mouse.y)
+            if (!dragged && generation === window.viewGeneration && row && row.key === pressedKey)
+                window.selectRow(row, overview)
+            pressedKey = ""
+        }
+        onWheel: wheel => {
+            if (!overview)
+                window.offset = window.limitScroll(window.offset - (wheel.pixelDelta.y || wheel.angleDelta.y / 3))
+        }
+    }
+
     function current(value) {
         return effectiveLive ? value : "—"
     }
@@ -255,35 +431,45 @@ Rectangle {
                 color: window.cardColor
                 border.color: window.lineColor
                 Label { x: 16; y: 12; text: "Последние события"; color: window.mutedColor; font.pixelSize: 16 }
-                Row {
-                    x: 16
-                    y: 42
+                Item {
+                    id: overviewList
+                    x: 16; y: 42
                     width: parent.width - 32
-                    spacing: 18
+                    height: parent.height - y - 10
                     Repeater {
-                        model: window.snapshot.events
-                        Label {
-                            required property var modelData
-                            width: (parent.width - 54) / 4
+                        model: Math.min(4, window.rows.length)
+                        Rectangle {
+                            id: tile
                             required property int index
-                            objectName: "summaryEvent" + index
-                            text: "#" + modelData.sequence + "\n" + modelData.title + "\nкадр " + modelData.frame
-                            font.pixelSize: 14
-                            wrapMode: Text.Wrap
+                            readonly property var row: window.rows[index] || null
+                            x: index * (width + 18)
+                            width: (overviewList.width - 54) / 4
+                            height: overviewList.height
+                            radius: 5
+                            color: window.selection && row && row.key === window.selection.key
+                                   ? window.lineColor : window.pageColor
+                            Label {
+                                objectName: "summaryEvent" + tile.index
+                                x: 10; y: 8; width: parent.width - 20
+                                text: tile.row ? "#" + tile.row.sequence + "\n" + tile.row.title
+                                                 + "\nкадр " + tile.row.frame : ""
+                                font.pixelSize: 15
+                                wrapMode: Text.Wrap
+                            }
                         }
                     }
                     Label {
-                        visible: window.snapshot.events.length === 0
+                        visible: !window.rows.length
                         text: "Событий текущего запуска пока нет"
                         color: window.mutedColor
                         font.pixelSize: 15
                     }
+                    RowGesture { id: overviewGesture; anchors.fill: parent; overview: true; objectName: "overviewGesture" }
                 }
             }
         }
-
         Item {
-            x: 0
+            id: details
             y: sourceStatus.y + sourceStatus.height + 5
             width: parent.width
             height: parent.height - y
@@ -291,99 +477,211 @@ Rectangle {
             Label {
                 objectName: "diagnosticsTitle"
                 text: "Текущий запуск · ревизия " + window.snapshot.revision
-                font.pixelSize: 19
-            }
-            Label {
-                anchors.right: parent.right
-                objectName: "accepted"
-                text: "Принято кадров: " + window.snapshot.accepted
                 font.pixelSize: 17
             }
-            Row {
-                y: 28
-                width: parent.width
-                spacing: 10
-                Repeater {
-                    model: window.snapshot.events
-                    Label {
-                        required property var modelData
-                        required property int index
-                        objectName: "diagnosticEvent" + index
-                        wrapMode: Text.Wrap
-                        width: (parent.width - 30) / 4
-                        text: "#" + modelData.sequence + " " + modelData.title
-                        color: window.mutedColor
-                        font.pixelSize: 14
-                    }
-                }
-                Label {
-                    visible: window.snapshot.events.length === 0
-                    text: "Текущий журнал пуст"
-                    color: window.mutedColor
-                    font.pixelSize: 14
-                }
+            Label {
+                x: Math.round(parent.width * 0.44)
+                objectName: "accepted"
+                text: "Принято кадров: " + window.snapshot.accepted
+                font.pixelSize: 16
             }
-            Row {
+            ActionButton {
+                objectName: "toggleJournal"
+                anchors.right: parent.right
+                width: 180; height: 32
+                label: window.journalOpen ? "Закрыть журнал" : "Открыть журнал"
+                onActivated: window.journalOpen = !window.journalOpen
+            }
+            Label {
+                objectName: "latest"
+                y: 24
+                text: "Последнее событие запуска · " + (window.rows.length
+                      ? "#" + window.rows[0].sequence + " " + window.rows[0].title : "—")
+                font.pixelSize: 14
+                color: window.accentColor
+            }
+            Rectangle {
                 id: services
-                y: window.snapshot.events.length === 0 ? 49 : 72
-                width: parent.width
-                spacing: 8
-                Repeater {
-                    model: [
-                        ["UDP", window.snapshot.udpOpen
-                            ? "Работает" : "Ошибка привязки"],
-                        ["Вход", !window.snapshot.udpOpen ? "Отключён" : window.snapshot.inputFault
-                            ? "Сбой операций" : "Работает"],
-                        ["HTTP", window.snapshot.httpStatus],
-                        ["SQLite", window.snapshot.sqliteStatus],
-                        ["Несохранено", window.snapshot.unsaved]
-                    ]
-                    Rectangle {
-                        required property var modelData
-                        width: (services.width - services.spacing * 4) / 5
-                        height: 46
-                        radius: 5
-                        color: window.cardColor
-                        border.color: window.lineColor
+                y: 49
+                width: Math.floor(details.width * 0.265)
+                height: details.height - y
+                color: window.cardColor
+                border.color: window.lineColor
+                radius: 7
+                Column {
+                    id: serviceLabels
+                    x: 9; y: 6; width: parent.width - 18
+                    Repeater {
+                        model: [
+                            ["UDP", window.snapshot.udpOpen ? "Работает" : "Ошибка привязки"],
+                            ["Вход", !window.snapshot.udpOpen ? "Отключён" : window.snapshot.inputFault
+                                ? "Сбой операций" : "Работает"],
+                            ["HTTP", window.snapshot.httpStatus],
+                            ["SQLite", window.snapshot.sqliteStatus],
+                            ["Несохранено", window.snapshot.unsaved]
+                        ]
                         Label {
-                            anchors.fill: parent
-                            anchors.margins: 3
-                            objectName: "service" + parent.modelData[0]
-                            text: parent.modelData[0] + ": " + parent.modelData[1]
+                            required property var modelData
+                            objectName: "service" + modelData[0]
+                            text: modelData[0] + ": " + modelData[1]
                             color: window.mutedColor
                             font.pixelSize: 14
-                            verticalAlignment: Text.AlignVCenter
-                            wrapMode: Text.Wrap
+                        }
+                    }
+                }
+                ScrollPane {
+                    id: counts
+                    objectName: "counters"
+                    x: 9; y: serviceLabels.y + serviceLabels.height + 5
+                    width: parent.width - 18
+                    height: Math.max(1, parent.height - y - 5)
+                    extent: 12 * 24
+                    Repeater {
+                        model: [
+                            ["Длина", window.snapshot.length], ["Сигнатура", window.snapshot.signature],
+                            ["Версия", window.snapshot.version], ["Флаги", window.snapshot.flags],
+                            ["CRC", window.snapshot.crc], ["Диапазон", window.snapshot.range],
+                            ["Сеанс", window.snapshot.sessionRejected], ["Дубликаты", window.snapshot.duplicate],
+                            ["Старые", window.snapshot.old], ["Сбои входа", window.snapshot.inputFailures],
+                            ["После паузы", window.snapshot.discardedPause], ["После ошибки", window.snapshot.discardedError]
+                        ]
+                        Item {
+                            id: stat
+                            required property int index
+                            required property var modelData
+                            width: parent.width
+                            y: index * 24
+                            height: 24
+                            Label { text: stat.modelData[0]; font.pixelSize: 14 }
+                            Label {
+                                objectName: "counter" + stat.modelData[0]
+                                anchors.right: parent.right
+                                text: stat.modelData[1]
+                                font.pixelSize: 14
+                            }
                         }
                     }
                 }
             }
-            Grid {
-                id: counters
-                objectName: "counters"
-                y: services.y + services.height + 4
-                width: parent.width
-                columns: 6
-                rowSpacing: 5
-                columnSpacing: 12
+            Item {
+                id: journal
+                objectName: "journal"
+                visible: window.journalOpen
+                clip: true
+                x: services.width + 10; y: services.y
+                width: window.selection ? Math.round(details.width * 0.265) : details.width - x
+                height: services.height
+                onHeightChanged: window.offset = window.limitScroll(window.offset)
+                Label {
+                    x: 10; y: 8
+                    visible: window.rows.length === 0
+                    text: "Текущий журнал пуст"
+                    color: window.mutedColor
+                    font.pixelSize: 15
+                }
                 Repeater {
-                    model: [
-                        ["Длина", window.snapshot.length], ["Сигнатура", window.snapshot.signature],
-                        ["Версия", window.snapshot.version], ["Флаги", window.snapshot.flags],
-                        ["CRC", window.snapshot.crc], ["Диапазон", window.snapshot.range],
-                        ["Сеанс", window.snapshot.sessionRejected], ["Дубликаты", window.snapshot.duplicate],
-                        ["Старые", window.snapshot.old], ["Сбои входа", window.snapshot.inputFailures],
-                        ["После паузы", window.snapshot.discardedPause], ["После ошибки", window.snapshot.discardedError]
-                    ]
+                    model: Math.min(window.rows.length, Math.max(0, Math.ceil(journal.height / window.rowHeight) + 1))
                     Rectangle {
-                        required property var modelData
-                        width: (counters.width - counters.columnSpacing * 5) / 6
-                        height: 40
-                        radius: 6
-                        color: window.cardColor
-                        border.color: window.lineColor
-                        Label { x: 8; y: 3; text: parent.modelData[0]; color: window.mutedColor; font.pixelSize: 14 }
-                        Label { anchors.right: parent.right; anchors.rightMargin: 8; objectName: "counter" + parent.modelData[0]; y: 20; text: parent.modelData[1]; font.pixelSize: 15 }
+                        id: slot
+                        required property int index
+                        readonly property int itemIndex: index + Math.floor(window.offset / window.rowHeight)
+                        readonly property var entry: window.rows[itemIndex] || null
+                        readonly property bool selected: !!(entry && window.selection && entry.key === window.selection.key)
+                        objectName: "row" + index
+                        visible: entry !== null
+                        width: journal.width - 7
+                        height: window.rowHeight - 2
+                        y: itemIndex * window.rowHeight - window.offset
+                        radius: 5
+                        color: selected ? window.lineColor : window.cardColor
+                        border.color: selected ? window.accentColor : window.lineColor
+                        Label {
+                            objectName: "diagnosticEvent" + slot.index
+                            x: 8; y: 5
+                            width: parent.width - 16
+                            text: slot.entry ? "#" + slot.entry.sequence + " " + slot.entry.title : ""
+                            font.pixelSize: 14
+                            wrapMode: Text.Wrap
+                        }
+                    }
+                }
+                Rectangle {
+                    visible: window.lastOffset > 0
+                    width: 4; radius: 2; color: window.mutedColor
+                    x: parent.width - width
+                    height: Math.max(10, journal.height * journal.height / Math.max(1, window.rows.length * window.rowHeight))
+                    y: (journal.height - height) * window.offset / Math.max(1, window.lastOffset)
+                }
+                RowGesture { id: listGesture; anchors.fill: parent; anchors.rightMargin: 7; overview: false; objectName: "listGesture" }
+            }
+            Rectangle {
+                id: card
+                objectName: "card"
+                visible: !!window.selection && window.journalOpen
+                x: journal.x + journal.width + 10; y: services.y
+                width: Math.max(1, parent.width - x)
+                height: services.height
+                radius: 8
+                color: window.cardColor
+                border.color: window.lineColor
+                ActionButton {
+                    objectName: "closeCard"
+                    width: 32; height: 30
+                    anchors.right: parent.right
+                    anchors.rightMargin: 6
+                    y: 5; label: "×"
+                    onActivated: window.closeCard()
+                }
+                Column {
+                    id: heading
+                    x: 10; y: 7; width: parent.width - 20
+                    Label {
+                        objectName: "cardTitle"
+                        width: parent.width - 34
+                        text: window.selection ? window.selection.title : ""
+                        color: window.accentColor
+                        font.pixelSize: 16
+                        wrapMode: Text.Wrap
+                    }
+                    Label {
+                        objectName: "cardOrigin"
+                        text: window.selection ? "Текущий запуск · На момент события" : ""
+                        font.pixelSize: 14
+                    }
+                    Label {
+                        objectName: "cardKey"
+                        width: parent.width
+                        text: window.selection ? window.selection.key : ""
+                        wrapMode: Text.WrapAnywhere
+                        color: window.mutedColor
+                        font.pixelSize: 14
+                    }
+                    Label {
+                        objectName: "outside"
+                        visible: window.outside
+                        text: window.outside ? "Вне текущего журнала" : ""
+                        color: window.warningColor
+                        font.pixelSize: 14
+                    }
+                }
+                ScrollPane {
+                    id: cardText
+                    objectName: "cardScroll"
+                    x: 10; y: heading.y + heading.height + 6
+                    width: parent.width - 20
+                    height: Math.max(1, parent.height - y - 6)
+                    extent: copy.height
+                    Label {
+                        id: copy
+                        objectName: "cardBody"
+                        width: parent.width
+                        readonly property var eventCopy: window.selection
+                        text: eventCopy ? "Сеанс " + eventCopy.session + " · кадр " + eventCopy.frame
+                              + "\nUTC " + eventCopy.utc + "\n" + eventCopy.facts
+                              + "\n\n" + eventCopy.reason + "\n\nПроверка стенда. " + eventCopy.check : ""
+                        lineHeight: 1.18
+                        wrapMode: Text.Wrap
+                        font.pixelSize: 14
                     }
                 }
             }

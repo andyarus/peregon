@@ -13,7 +13,7 @@ def verify(suite, *, core_only, full):
     if full and not core_only:
         required.add("simulator.acceptance")
     if not core_only:
-        required.update({"input.udp", "input.loop", "panel.startup"})
+        required.update({"input.udp", "input.loop", "panel.startup", "panel.cards"})
 
     passed = set()
     for case in suite.findall("testcase"):

@@ -20,6 +20,7 @@ bool Presentation::start(const peregon::TripModel &model, const PanelSourceStatu
     const auto &initial = model.snapshot();
     if (!load_panel(view_, initial, {}, source, model.journal()))
         return false;
+    view_.rootObject()->setProperty("trackTransfers", true);
     view_.resize(size());
     view_.create();
     setTitle(view_.title());
@@ -94,6 +95,7 @@ void Presentation::transfer()
     }
     store_.flush(area);
     ++transfers_;
+    QMetaObject::invokeMethod(view_.rootObject(), "framePresented", Qt::DirectConnection);
 }
 
 bool Presentation::event(QEvent *event)

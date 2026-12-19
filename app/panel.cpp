@@ -1,4 +1,5 @@
 #include "panel.hpp"
+#include "event_card.hpp"
 #include "trip.hpp"
 
 #include <QQuickView>
@@ -32,40 +33,35 @@ QString effort(const std::optional<std::int16_t> &percent)
     return QStringLiteral("Выбег");
 }
 
-QString eventTitle(const peregon::Event &event)
+QVariantList journalCards(QQuickView &view, const std::deque<peregon::Event> &journal)
 {
-    using peregon::EventType;
-    switch (event.type) {
-    case EventType::connected: return QStringLiteral("Подключение");
-    case EventType::lost: return QStringLiteral("Потеря связи");
-    case EventType::restored: return QStringLiteral("Связь восстановлена");
-    case EventType::doors_on: return QStringLiteral("Двери открыты в движении");
-    case EventType::doors_off:
-        return std::get<peregon::FrameFacts>(event.facts).doors_open
-            ? QStringLiteral("Остановка с открытыми дверями")
-            : QStringLiteral("Двери закрыты");
-    case EventType::speed_on: return QStringLiteral("Превышение скорости");
-    case EventType::speed_off: return QStringLiteral("Скорость в норме");
+    // Events never change after recording. New readings with the same journal
+    // can reuse the detached descriptions without reformatting 200 dates.
+    const auto previous = view.property("journalCards").toList();
+    if (journal.empty()) {
+        if (!previous.empty())
+            view.setProperty("journalCards", QVariantList{});
+        return {};
     }
-    return {};
+    const auto newest = peregon::eventCard(journal.front());
+    if (previous.size() == qsizetype(journal.size()) && previous.front().toMap() == newest)
+        return previous;
+    QVariantList rows;
+    rows.reserve(qsizetype(journal.size()));
+    rows.append(newest);
+    for (std::size_t i = 1; i < journal.size(); ++i)
+        rows.append(peregon::eventCard(journal[i]));
+    view.setProperty("journalCards", rows);
+    return rows;
 }
 
-QVariantMap panelState(const peregon::TripSnapshot &snapshot, const peregon::InputStats &stats,
+QVariantMap panelState(QQuickView &view, const peregon::TripSnapshot &snapshot,
+                       const peregon::InputStats &stats,
                        const PanelSourceStatus &source,
                        const std::deque<peregon::Event> &journal)
 {
     using peregon::Alarm;
     using peregon::Connection;
-    QVariantList events;
-    // The panel receives newest-first copies. A later history controller can
-    // replace this bounded current-run view without changing the QML contract.
-    for (auto it = journal.begin(); it != journal.end() && events.size() < 4; ++it) {
-        events.push_back(QVariantMap{
-            {QStringLiteral("sequence"), QString::number(it->sequence)},
-            {QStringLiteral("title"), eventTitle(*it)},
-            {QStringLiteral("frame"), QVariant::fromValue<qulonglong>(it->frame_number)},
-        });
-    }
     const auto connection = !source.open
         ? QStringLiteral("Ошибка приёма")
         : snapshot.connection == Connection::live
@@ -115,7 +111,7 @@ QVariantMap panelState(const peregon::TripSnapshot &snapshot, const peregon::Inp
         {QStringLiteral("httpStatus"), QStringLiteral("Отключено (этап A)")},
         {QStringLiteral("sqliteStatus"), QStringLiteral("Отключено (этап A)")},
         {QStringLiteral("unsaved"), 0},
-        {QStringLiteral("events"), events},
+        {QStringLiteral("events"), journalCards(view, journal)},
     };
     return state;
 }
@@ -130,7 +126,7 @@ bool load_panel(QQuickView &view, const peregon::TripSnapshot &snapshot,
     view.setMinimumSize({1024, 720});
     view.setResizeMode(QQuickView::SizeRootObjectToView);
     view.setInitialProperties(
-        {{QStringLiteral("snapshot"), panelState(snapshot, stats, source, journal)}});
+        {{QStringLiteral("snapshot"), panelState(view, snapshot, stats, source, journal)}});
     view.setSource(QUrl(QStringLiteral("qrc:/qml/Main.qml")));
     return view.status() == QQuickView::Ready && view.rootObject() != nullptr;
 }
@@ -140,5 +136,5 @@ void update_panel(QQuickView &view, const peregon::TripSnapshot &snapshot,
                   const std::deque<peregon::Event> &journal)
 {
     if (view.rootObject())
-        view.rootObject()->setProperty("snapshot", panelState(snapshot, stats, source, journal));
+        view.rootObject()->setProperty("snapshot", panelState(view, snapshot, stats, source, journal));
 }

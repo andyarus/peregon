@@ -13,6 +13,8 @@ struct PanelSourceStatus {
     QString error;
     std::uint64_t revision{};
     StorageStatus storage;
+    QString httpStatus{QStringLiteral("Отключено")};
+    bool httpFailed{};
 };
 
 [[nodiscard]] bool load_panel(QQuickView &view, const peregon::TripSnapshot &snapshot,

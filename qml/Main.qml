@@ -353,7 +353,8 @@ Rectangle {
         width: settings.x - x - 18
         height: 75
         visible: !window.shuttingDown && text.length > 0
-        text: window.snapshot.storageWarning || ""
+        text: [window.snapshot.storageWarning || "", window.snapshot.httpFailed
+               ? "Ошибка HTTP" : ""].filter(value => value.length > 0).join(" · ")
         color: window.warningColor
         font.pixelSize: 15
         wrapMode: Text.Wrap
@@ -667,8 +668,7 @@ Rectangle {
                         model: [
                             ["UDP", window.snapshot.udpOpen ? "Работает" : "Ошибка привязки"],
                             ["Вход", !window.snapshot.udpOpen ? "Отключён" : window.snapshot.inputFault
-                                ? "Сбой операций" : "Работает"],
-                            ["HTTP", window.snapshot.httpStatus]
+                                ? "Сбой операций" : "Работает"]
                         ]
                         Label {
                             required property var modelData
@@ -676,6 +676,20 @@ Rectangle {
                             text: modelData[0] + ": " + modelData[1]
                             color: window.mutedColor
                             font.pixelSize: 14
+                        }
+                    }
+                    ScrollPane {
+                        width: parent.width
+                        extent: httpLabel.height
+                        height: Math.min(34, extent)
+                        Label {
+                            id: httpLabel
+                            objectName: "serviceHTTP"
+                            width: parent.width
+                            text: "HTTP: " + window.snapshot.httpStatus
+                            color: window.snapshot.httpFailed ? window.warningColor : window.mutedColor
+                            font.pixelSize: 14
+                            wrapMode: Text.Wrap
                         }
                     }
                     ScrollPane {

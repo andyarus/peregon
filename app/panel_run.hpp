@@ -4,6 +4,7 @@
 #include "input_loop.hpp"
 #include "presentation.hpp"
 #include "udp_source.hpp"
+#include "status_server.hpp"
 
 #include <memory>
 
@@ -12,15 +13,19 @@ class PanelRun final {
 public:
     PanelRun(std::uint16_t session, peregon::RunId run, QString file, quint16 port = 45454,
              peregon::WriteObserver observer = {},
-             Presentation::Clock clock = std::chrono::steady_clock::now);
+             Presentation::Clock clock = std::chrono::steady_clock::now,
+             std::optional<quint16> httpPort = std::nullopt);
     void start();
     Presentation &window() { return window_; }
+    const peregon::StatusServer *httpServer() const { return http_.get(); }
+    quint16 httpPort() const { return httpPort_; }
     quint16 port() const { return source_ ? source_->port() : 0; }
 
 private:
     void openInput();
     void publish(bool updateView = false);
     bool closeRequested();
+    void finishClose();
 
     Presentation::Clock clock_;
     peregon::TripModel model_;
@@ -31,4 +36,7 @@ private:
     std::unique_ptr<peregon::InputLoop> loop_;
     Presentation window_;
     HistorySession history_;
+    std::unique_ptr<peregon::StatusServer> http_;
+    quint16 httpPort_{};
+    bool httpStopped_{true};
 };

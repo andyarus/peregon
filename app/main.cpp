@@ -33,11 +33,25 @@ int main(int argc, char *argv[])
                       QStringLiteral("N"), QStringLiteral("1")});
     parser.addOption(QCommandLineOption{QStringLiteral("database"), QStringLiteral("Файл истории SQLite"),
                                         QStringLiteral("FILE")});
+    parser.addOption(QCommandLineOption{QStringLiteral("udp-port"), QStringLiteral("Порт приёма UDP"),
+                                        QStringLiteral("PORT"), QStringLiteral("45454")});
+    parser.addOption(QCommandLineOption{QStringLiteral("http-port"), QStringLiteral("Порт диагностики HTTP"),
+                                        QStringLiteral("PORT"), QStringLiteral("45455")});
+    parser.addOption(QCommandLineOption{QStringLiteral("no-http"), QStringLiteral("Отключить HTTP")});
     parser.process(app);
     bool valid = false;
     const auto session = parser.value(QStringLiteral("session")).toUShort(&valid);
     if (!valid || !session || !parser.positionalArguments().isEmpty()) {
         qCritical("Expected --session N, 1 <= N <= 65535");
+        return 2;
+    }
+
+    bool udpOk = false, httpOk = false;
+    const auto udp = parser.value(QStringLiteral("udp-port")).toUShort(&udpOk);
+    const auto http = parser.value(QStringLiteral("http-port")).toUShort(&httpOk);
+    const bool disabled = parser.isSet(QStringLiteral("no-http"));
+    if (!udpOk || !udp || !httpOk || !http || (disabled && parser.isSet(QStringLiteral("http-port")))) {
+        qCritical("Expected ports 1 to 65535. Use either --http-port or --no-http.");
         return 2;
     }
 
@@ -48,7 +62,8 @@ int main(int argc, char *argv[])
         if (!path.isEmpty() && QDir().mkpath(path))
             file = QDir(path).filePath(QStringLiteral("events.sqlite"));
     }
-    PanelRun run(session, newRunId(), file);
+    PanelRun run(session, newRunId(), file, udp, {}, std::chrono::steady_clock::now,
+                 disabled ? std::nullopt : std::optional<quint16>{http});
     run.start();
     return app.exec();
 }

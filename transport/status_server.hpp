@@ -1,0 +1,39 @@
+#pragma once
+
+#include <QByteArray>
+#include <QString>
+#include <QThread>
+
+#include <atomic>
+#include <mutex>
+
+class QTcpSocket;
+
+namespace peregon {
+
+class StatusServer final : public QThread {
+    Q_OBJECT
+public:
+    explicit StatusServer(quint16 port);
+    ~StatusServer() override;
+
+    void publish(QByteArray compactJson);
+    void stop();
+
+signals:
+    void listening(quint16 port, QString error);
+    void clientsChanged(int count);
+    void snapshotAcquired();
+    void partialRequest();
+
+private:
+    void run() override;
+    void readRequest(QTcpSocket *client);
+
+    const quint16 port_;
+    std::atomic_bool stopping_{};
+    std::mutex mutex_;
+    QByteArray latest_;
+};
+
+} // namespace peregon

@@ -85,11 +85,16 @@ if(PEREGON_WITH_QT)
         target_link_libraries(peregon_udp PRIVATE ws2_32)
     endif()
 
+    add_library(peregon_http STATIC transport/status_server.cpp transport/status_server.hpp)
+    set_target_properties(peregon_http PROPERTIES AUTOMOC ON)
+    target_include_directories(peregon_http PUBLIC transport)
+    target_link_libraries(peregon_http PUBLIC Qt6::Network)
+
     add_library(peregon_panel OBJECT app/panel.cpp app/presentation.cpp app/event_card.cpp
-        app/history_session.cpp app/history_session.hpp app/panel_run.cpp)
+        app/history_session.cpp app/history_session.hpp app/panel_run.cpp app/status_json.cpp)
     set_target_properties(peregon_panel PROPERTIES AUTOMOC ON)
     target_include_directories(peregon_panel PUBLIC app)
-    target_link_libraries(peregon_panel PUBLIC Qt6::Quick peregon_input_loop peregon_udp peregon_storage)
+    target_link_libraries(peregon_panel PUBLIC Qt6::Quick peregon_input_loop peregon_udp peregon_storage peregon_http)
     qt_add_resources(peregon_panel panel PREFIX "/" FILES qml/Main.qml)
 
     add_executable(peregon app/main.cpp)
@@ -97,6 +102,11 @@ if(PEREGON_WITH_QT)
 
     if(BUILD_TESTING)
         find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Test)
+        add_executable(status_server_test tests/status_server_test.cpp)
+        target_link_libraries(status_server_test PRIVATE peregon_http)
+        add_test(NAME http.server COMMAND status_server_test)
+        set_tests_properties(http.server PROPERTIES TIMEOUT 30)
+
         add_executable(history_store_test tests/history_store_test.cpp app/event_card.cpp)
         target_include_directories(history_store_test PRIVATE app)
         target_link_libraries(history_store_test PRIVATE peregon_storage)

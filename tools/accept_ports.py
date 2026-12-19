@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -108,8 +109,10 @@ def verify_requests(http):
 
 
 @contextmanager
-def panel(binary, db, udp, http, defaults=False, *, busy_udp=False, busy_http=False):
+def panel(binary, db, udp, http, defaults=False, *, busy_udp=False, busy_http=False, session=None):
     ports = [] if defaults else ["--udp-port", str(udp), "--http-port", str(http)]
+    if session is not None:
+        ports.extend(["--session", str(session)])
     trace = db.with_suffix(".log")
     env = dict(os.environ, PEREGON_TRACE_BIND="1")
     with trace.open("xb") as log, process(binary, "--database", db, *ports, env=env, stderr=log) as child:
@@ -221,15 +224,32 @@ def smoke(binary, work):
     udp = free_port(socket.SOCK_DGRAM)
     http = free_port(socket.SOCK_STREAM)
     observed = []
-    with panel(binary, work / "smoke.sqlite", udp, http) as child:
+    # A GUI option parser must not swallow the panel's session argument.
+    with process(binary, "--database", work / "invalid.sqlite", "--session", "0",
+                 "--udp-port", str(udp), "--http-port", str(http)) as invalid:
+        check(invalid.wait(timeout=8) == 2, "Invalid session was not rejected")
+    # A token in the value position must remain the literal file name.
+    with subprocess.Popen([binary, "--database", "--session", "--session", "1001", "--udp-port",
+                           str(udp), "--http-port", str(http)], cwd=work, stdin=subprocess.DEVNULL) as literal:
+        try:
+            expect(literal, udp, http)
+            check(status(http)["session"] == 1001, "Session following a file name was lost")
+            wait_database(literal, work / "--session")
+        finally:
+            if literal.poll() is None:
+                literal.kill()
+    with panel(binary, work / "smoke.sqlite", udp, http, session=65535) as child:
         expect(child, udp, http)
-        check(status(http)["connection"] == "waiting", "Expected a fresh panel")
+        initial = status(http)
+        check(initial["connection"] == "waiting" and initial["session"] == 65535,
+              "Expected a fresh panel in the selected session")
         with process(sys.executable, ROOT / "simulator/peregon_simulator.py", "--scenario",
-                     "disconnect", "--port", str(udp), "--quiet") as sender:
+                     "disconnect", "--port", str(udp), "--session", "65535", "--quiet") as sender:
             deadline = time.monotonic() + 15
             while True:
                 done = sender.poll() is not None
                 data = status(http)
+                check(data["session"] == 65535, "Unexpected session change")
                 state = data["connection"]
                 if not observed or state != observed[-1]:
                     if state == "live":

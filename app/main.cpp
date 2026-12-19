@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string_view>
 
 namespace {
 
@@ -26,7 +27,21 @@ peregon::RunId newRunId()
 
 int main(int argc, char *argv[])
 {
+    // QGuiApplication reserves --session for desktop session management and
+    // removes the following argument. Preserve the panel's public CLI.
+    static char telemetrySession[] = "--telemetry-session";
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--session")
+            argv[i] = telemetrySession;
+    }
     QGuiApplication app(argc, argv);
+    // Qt may remove its own switches. Restore only our placeholders, in
+    // the surviving argv, including a literal file named "--session".
+    static char original[] = "--session";
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] == telemetrySession)
+            argv[i] = original;
+    }
     QCommandLineParser parser;
     parser.addHelpOption();
     parser.addOption(QCommandLineOption{QStringLiteral("session"), QStringLiteral("Номер сеанса (1–65535)"),

@@ -2,6 +2,7 @@
 #include "event_card.hpp"
 #include "panel.hpp"
 #include <QColor>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
 #include <QFont>
@@ -109,11 +110,24 @@ struct Panel : QQuickView {
             CHECK(delta < 0 ? r.bottom() <= pane->height() + 1 : r.top() >= -1);
         }
     }
+    void resizePanel(QSize target)
+    {
+        resize(target);
+        // X11 can deliver the resize event later than QWindow::resize().
+        // Wait for the actual scene before hit testing or recording geometry.
+        QGuiApplication::sync();
+        QDeadlineTimer limit(3000);
+        while (size() != target || rootObject()->size() != QSizeF(target)) {
+            CHECK(!limit.hasExpired());
+            QTest::qWait(2);
+        }
+    }
     Layout render(QSize expected, const QString &directory = {})
     {
         QCoreApplication::processEvents();
         const auto image = grabWindow();
-        CHECK(size() == expected && image.size() == expected && devicePixelRatio() == 1);
+        CHECK(size() == expected && rootObject()->size() == QSizeF(expected));
+        CHECK(image.size() == expected && devicePixelRatio() == 1);
         CHECK(image.pixelColor(0, 0) == QColor(flag("dayTheme") ? "#edf3f7" : "#0d1824"));
         Layout layout;
         layout.inspect(rootObject(), QRectF(QPointF{}, expected));
@@ -179,7 +193,7 @@ struct Panel : QQuickView {
             checkPosition();
             click("themeButton");
             checkPosition();
-            resize(target);
+            resizePanel(target);
             render(target);
             checkPosition();
             CHECK(text("outside") == "Вне страницы" && text("cardKey") == key && text("cardBody") == body);
@@ -230,7 +244,7 @@ int main(int argc, char **argv)
                                   {"end", false}, {"loading", false}, {"error", ""}};
         source.storage.sqliteStatus = "Готово";
         if (http) source.httpStatus = "127.0.0.1:45455";
-        view.resize(size);
+        view.resizePanel(size);
         update_panel(view, model.snapshot(), {}, source, model.journal());
         if (view.flag("dayTheme") != day) view.click("themeButton");
         if (view.flag("diagnostics") != diagnostics) view.click("screenButton");

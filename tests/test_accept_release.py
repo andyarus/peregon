@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tools.accept_release import commands, validate
+from tools.accept_release import commands, environment, validate
 
 
 class Evidence(unittest.TestCase):
@@ -18,6 +18,14 @@ class Evidence(unittest.TestCase):
     def check(self, name, data):
         self.log.write_text(data)
         validate(name, self.log, self.output)
+
+    def test_windows_fonts(self):
+        parent = {"SYSTEMROOT": "C:/Windows", "QT_QPA_PLATFORM": "offscreen"}
+        result = environment(parent, "nt")
+        self.assertEqual(Path(result["QT_QPA_FONTDIR"]), Path("C:/Windows/Fonts"))
+        self.assertNotIn("QT_QPA_FONTDIR", parent)
+        self.assertNotIn("QT_QPA_FONTDIR", environment({"SYSTEMROOT": "C:/Windows"}, "nt"))
+        self.assertNotIn("QT_QPA_FONTDIR", environment({"QT_QPA_PLATFORM": "xcb"}, "posix"))
 
     def test_required_results(self):
         for group, count in (("instruments", 5), ("history", 4), ("services", 8)):

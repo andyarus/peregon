@@ -159,6 +159,16 @@ def clean():
     return not git("status", "--porcelain", "--untracked-files=normal")
 
 
+def environment(parent, system):
+    env = dict(parent, QT_QUICK_BACKEND="software", QT_SCALE_FACTOR="1",
+               QT_SCREEN_SCALE_FACTORS="1", PYTHONUTF8="1")
+    if system == "nt" and env.get("QT_QPA_PLATFORM") == "offscreen":
+        # Python normalizes Windows environment keys to upper case. A
+        # plain dict copy no longer supports case-insensitive lookups.
+        env["QT_QPA_FONTDIR"] = str(Path(env["SYSTEMROOT"]) / "Fonts")
+    return env
+
+
 def main():
     import psutil
 
@@ -174,10 +184,7 @@ def main():
     if not clean() or output.is_relative_to(ROOT):
         parser.error("Use a clean checkout and a new output path outside the checkout")
     output.mkdir(parents=True, exist_ok=False)
-    env = dict(os.environ, QT_QUICK_BACKEND="software", QT_SCALE_FACTOR="1",
-               QT_SCREEN_SCALE_FACTORS="1", PYTHONUTF8="1")
-    if os.name == "nt" and env.get("QT_QPA_PLATFORM") == "offscreen":
-        env["QT_QPA_FONTDIR"] = str(Path(env["SystemRoot"]) / "Fonts")
+    env = environment(os.environ, os.name)
     report = dict(group=args.group, scenarios=args.scenarios, revision=revision,
                   source_tree=git("rev-parse", "HEAD^{tree}"), system=platform.platform(),
                   machine=platform.machine(), python=platform.python_version(),

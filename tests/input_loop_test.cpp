@@ -11,6 +11,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <optional>
 
 namespace {
 using namespace peregon;
@@ -22,6 +24,47 @@ using namespace std::chrono_literals;
 } } while (false)
 
 const auto stopped = QByteArray::fromHex("504701000000002a0000003cffe701e00c1c03520001d022");
+
+TelemetryInput stoppedSample()
+{
+    return {42, 1, 0, 60, -25, 480, 3100, 850, false};
+}
+
+struct QueueSource final : InputSource {
+    std::deque<Sample> queue;
+    mutable std::optional<Sample> current;
+    int taken{};
+    int attempts{};
+    int faults{};
+    mutable int decodes{};
+
+    InputTime openedAt() const override { return InputTime{}; }
+    QueueState poll() const override
+    {
+        return queue.empty() ? QueueState::empty : QueueState::available;
+    }
+    ReadStatus take() override
+    {
+        ++attempts;
+        if (taken == 32 && faults > 0) {
+            --faults;
+            return ReadStatus::error;
+        }
+        CHECK(!queue.empty());
+        current = queue.front();
+        queue.pop_front();
+        ++taken;
+        return ReadStatus::taken;
+    }
+    Sample decode() const override
+    {
+        CHECK(current);
+        ++decodes;
+        const auto sample = *current;
+        current.reset();
+        return sample;
+    }
+};
 
 void turn(InputLoop &loop)
 {
@@ -42,15 +85,12 @@ void sendSingle(QUdpSocket &sender, const UdpSource &source)
 
 void bursts()
 {
-    UdpSource source(0);
-    CHECK(source.isOpen());
+    QueueSource source;
     TripModel model(1, RunId{1});
     auto now = source.openedAt();
     InputLoop loop(source, model, [&] { return now; });
-    QUdpSocket sender;
-    CHECK(sender.bind(QHostAddress::LocalHost, 0, QUdpSocket::DontShareAddress));
     for (int i = 0; i < 65; ++i) {
-        CHECK(sender.writeDatagram(stopped, QHostAddress::LocalHost, source.port()) == 24);
+        source.queue.push_back(stoppedSample());
         loop.notify();
     }
     // No new notifications, no timer delivery. Each posted call has one budget.
@@ -61,7 +101,7 @@ void bursts()
     }
     CHECK(source.poll() == QueueState::empty);
     CHECK(model.journal().size() == 1 && model.journal().front().type == EventType::connected);
-    sendSingle(sender, source);
+    source.queue.push_back(stoppedSample());
     loop.notify();
     loop.stop();
     turn(loop);
@@ -71,12 +111,47 @@ void bursts()
     CHECK(model.snapshot().rejected.duplicate == 64);
 }
 
+void udpBurst()
+{
+    UdpSource source(0);
+    CHECK(source.isOpen());
+    TripModel model(1, RunId{1});
+    InputLoop loop(source, model);
+    turn(loop);
+    CHECK(!model.snapshot().accepted_frames && source.poll() == QueueState::empty);
+    auto *timer = loop.findChild<QTimer *>();
+    CHECK(timer && timer->isActive());
+    timer->stop();
+    int notifications = 0;
+    source.onReady(loop, [&] {
+        ++notifications;
+        loop.notify();
+    });
+
+    QUdpSocket sender;
+    CHECK(sender.bind(QHostAddress::LocalHost, 0, QUdpSocket::DontShareAddress));
+    for (int i = 0; i < 65; ++i)
+        CHECK(sender.writeDatagram(stopped, QHostAddress::LocalHost, source.port()) == 24);
+
+    QEventLoop wait;
+    QTimer observer;
+    QObject::connect(&observer, &QTimer::timeout, &wait, [&] {
+        if (model.snapshot().accepted_frames + model.snapshot().rejected.duplicate == 65)
+            wait.quit();
+    });
+    observer.start(1);
+    QTimer::singleShot(2000, &wait, &QEventLoop::quit);
+    wait.exec();
+    CHECK(model.snapshot().accepted_frames == 1);
+    CHECK(model.snapshot().rejected.duplicate == 64);
+    CHECK(notifications >= 1 && source.poll() == QueueState::empty);
+    loop.stop();
+}
+
 struct TestSource final : InputSource {
     UdpSource udp{0};
     mutable int polls{};
-    int taken{};
     int attempts{};
-    int faults{};
     mutable int decodes{};
     InputTime openedAt() const override { return udp.openedAt(); }
     QueueState poll() const override
@@ -87,14 +162,7 @@ struct TestSource final : InputSource {
     ReadStatus take() override
     {
         ++attempts;
-        if (taken == 32 && faults > 0) {
-            --faults;
-            return ReadStatus::error;
-        }
-        const auto status = udp.take();
-        if (status == ReadStatus::taken)
-            ++taken;
-        return status;
+        return udp.take();
     }
     Sample decode() const override
     {
@@ -148,9 +216,8 @@ void quiet_source()
 
 void recovery(int faults, bool controlled = false)
 {
-    TestSource source;
+    QueueSource source;
     source.faults = faults;
-    CHECK(source.udp.isOpen());
     TripModel model(1, RunId{1});
     auto now = source.openedAt() + 1500ms;
     InputLoop loop(source, model, [&] { return now; });
@@ -164,17 +231,13 @@ void recovery(int faults, bool controlled = false)
         if (faults > 1)
             loop.notify();
     });
-    QUdpSocket sender;
-    CHECK(sender.bind(QHostAddress::LocalHost, 0, QUdpSocket::DontShareAddress));
-    for (int i = 0; i < 33; ++i) {
-        const auto packet = i == 0 ? QByteArray{} : stopped;
-        CHECK(sender.writeDatagram(packet, QHostAddress::LocalHost, source.udp.port()) == packet.size());
-    }
+    for (int i = 0; i < 33; ++i)
+        source.queue.push_back(stoppedSample());
     turn(loop);
     CHECK(source.taken == 32 && source.attempts == 32 && loop.stats().discarded_pause == 32);
     turn(loop);
     CHECK(source.taken == 32 && source.attempts == 33 && loop.stats().fault);
-    CHECK(source.udp.poll() == QueueState::available);
+    CHECK(source.poll() == QueueState::available);
     loop.notify();
     turn(loop);
     CHECK(source.attempts == 33);
@@ -187,7 +250,7 @@ void recovery(int faults, bool controlled = false)
             CHECK(ticks == tick && source.attempts == 33 + tick);
             CHECK(loop.stats().fault == (tick < faults));
             if (tick < faults) {
-                CHECK(source.udp.poll() == QueueState::available);
+                CHECK(source.poll() == QueueState::available);
                 CHECK(source.taken == 32 && loop.stats().discarded_pause == 32);
                 loop.notify();
                 turn(loop);
@@ -202,9 +265,9 @@ void recovery(int faults, bool controlled = false)
     CHECK(loop.stats().discarded_pause == 33 && loop.stats().discarded_error == 0);
     CHECK(source.taken == 33 && source.attempts == 33 + faults && source.decodes == 0);
     CHECK(ticks >= faults && !model.snapshot().rejected.length);
-    CHECK(!model.snapshot().frame_number && source.udp.poll() == QueueState::empty);
+    CHECK(!model.snapshot().frame_number && source.poll() == QueueState::empty);
     CHECK(model.snapshot().connection == Connection::waiting && model.journal().empty());
-    sendSingle(sender, source.udp);
+    source.queue.push_back(stoppedSample());
     loop.notify();
     turn(loop);
     CHECK(model.snapshot().frame_number == 42 && model.snapshot().accepted_frames == 1);
@@ -240,6 +303,7 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     bursts();
+    udpBurst();
     quiet_source();
     recovery(1);
     recovery(3);

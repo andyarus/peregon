@@ -6,25 +6,27 @@ from tools.run_tests import verify
 
 class CTestReportTest(unittest.TestCase):
     def setUp(self):
-        self.suite = ET.Element("testsuite", tests="10")
+        self.suite = ET.Element("testsuite", tests="13")
         for name in ("decoder.frame_crc", "model.startup", "model.events", "input.dispatcher",
                      "simulator.protocol", "input.udp", "input.loop",
+                     "history.view", "history.store", "history.worker",
                      "panel.cards", "simulator.acceptance", "panel.startup"):
             ET.SubElement(self.suite, "testcase", name=name, status="run")
 
     def test_core_only(self):
         verify(self.suite, core_only=False, full=True)
         for case in list(self.suite):
-            if case.get("name") in {"simulator.acceptance", "panel.cards", "panel.startup", "input.udp", "input.loop"}:
+            if case.get("name") in {"simulator.acceptance", "panel.cards", "panel.startup",
+                                     "input.udp", "input.loop", "history.store", "history.worker"}:
                 self.suite.remove(case)
-        self.suite.set("tests", "5")
+        self.suite.set("tests", "6")
         verify(self.suite, core_only=True, full=True)
         with self.assertRaises(ValueError):
             verify(self.suite, core_only=False, full=True)
 
     def test_fast_may_exclude_acceptance(self):
         self.suite.remove(self.suite[-2])
-        self.suite.set("tests", "9")
+        self.suite.set("tests", "12")
         verify(self.suite, core_only=False, full=False)
         with self.assertRaises(ValueError):
             verify(self.suite, core_only=False, full=True)
@@ -40,7 +42,7 @@ class CTestReportTest(unittest.TestCase):
             verify(self.suite, core_only=False, full=True)
 
     def test_partial_report_and_duplicate(self):
-        self.suite.set("tests", "11")
+        self.suite.set("tests", "14")
         with self.assertRaises(ValueError):
             verify(self.suite, core_only=False, full=True)
         ET.SubElement(self.suite, "testcase", name="model.startup", status="run")
@@ -48,13 +50,14 @@ class CTestReportTest(unittest.TestCase):
             verify(self.suite, core_only=False, full=True)
 
     def test_missing_required_test(self):
-        for name in ("model.events", "input.dispatcher", "input.udp", "input.loop", "panel.cards"):
+        for name in ("model.events", "input.dispatcher", "input.udp", "input.loop", "panel.cards",
+                     "history.view", "history.store", "history.worker"):
             suite = ET.fromstring(ET.tostring(self.suite))
             suite.remove(suite.find(f"testcase[@name='{name}']"))
             suite.set("tests", str(len(suite)))
             for full in (True, False):
                 with self.subTest(name=name, full=full), self.assertRaisesRegex(ValueError, name):
                     verify(suite, core_only=False, full=full)
-            if name in {"model.events", "input.dispatcher"}:
+            if name in {"model.events", "input.dispatcher", "history.view"}:
                 with self.subTest(name=name, core=True), self.assertRaisesRegex(ValueError, name):
                     verify(suite, core_only=True, full=True)

@@ -8,6 +8,7 @@
 #include <QUdpSocket>
 
 #include <array>
+#include <cstdio>
 #include <stdexcept>
 #include <thread>
 
@@ -102,12 +103,27 @@ std::vector<Reply> pollStatus(quint16 httpPort, Time begin, int count)
     timeout.setSingleShot(true);
     QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
     for (int i = 0; i < count; ++i) {
+        const auto due = begin + i * 50ms;
+        const auto endSlot = due + 50ms;
+        qint64 written = 0;
+        Time sent{};
         QTcpSocket socket;
         socket.setProxy(QNetworkProxy::NoProxy);
         socket.setReadBufferSize(65536);
         QObject::connect(&socket, &QTcpSocket::errorOccurred, &loop, &QEventLoop::quit);
         QObject::connect(&socket, &QTcpSocket::disconnected, &loop, &QEventLoop::quit);
-        const auto started = tick(begin + i * 50ms, 50ms);
+        // A response may finish after the next slot opens. Check the actual
+        // write against that slot, never issue a replacement for a missed one.
+        QObject::connect(&socket, &QTcpSocket::bytesWritten, &loop, [&](qint64 size) {
+            written += size;
+            sent = Clock::now();
+        });
+        std::this_thread::sleep_until(due);
+        const auto started = Clock::now();
+        if (started < due || started >= endSlot) {
+            std::fprintf(stderr, "Missed HTTP slot %d before connect\n", i);
+            throw std::runtime_error("Invalid HTTP schedule");
+        }
         timeout.start(2000);
         socket.connectToHost(QHostAddress::LocalHost, httpPort);
         if (socket.write(request) != request.size())
@@ -117,6 +133,10 @@ std::vector<Reply> pollStatus(quint16 httpPort, Time begin, int count)
         if (!timeout.isActive() || socket.error() != QAbstractSocket::RemoteHostClosedError)
             throw std::runtime_error("Status request timed out or failed");
         timeout.stop();
+        if (written != request.size() || sent < started || sent >= endSlot) {
+            std::fprintf(stderr, "Incomplete or late HTTP write in slot %d\n", i);
+            throw std::runtime_error("Invalid HTTP transmission");
+        }
         const auto response = socket.readAll();
         const auto end = response.indexOf("\r\n\r\n");
         if (end < 0 || !response.startsWith("HTTP/1.1 200 OK\r\n"))
@@ -126,7 +146,7 @@ std::vector<Reply> pollStatus(quint16 httpPort, Time begin, int count)
         if (!header.contains("\r\nContent-Type: application/json\r\n") ||
             !header.contains("\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n"))
             throw std::runtime_error("Invalid status response headers or body length");
-        replies.push_back({started, finished, body});
+        replies.push_back({started, finished, body, sent - due});
     }
     return replies;
 }

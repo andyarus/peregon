@@ -44,6 +44,15 @@ def commands(group, binaries, output, scenarios):
 
 def validate(name, log, output):
     lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    if name in ("load", "dynamic", "dynamic-small", "history", "history-small", "outages-load"):
+        count, requests = (10, 120) if name == "outages-load" else (1, 1200)
+        timings = [line for line in lines if line.startswith("http,")]
+        if len(timings) != count:
+            raise ValueError("Missing HTTP series")
+        for line in timings:
+            result = re.fullmatch(r"http,requests=(\d+),slot_us=50000,latest_write_us=(\d+)", line)
+            if not result or int(result[1]) != requests or int(result[2]) >= 50_000:
+                raise ValueError("Incomplete HTTP load")
     if name == "layout":
         folder = output / "layout"
         files = {f.stem for f in folder.glob("*.png") if f.stat().st_size}

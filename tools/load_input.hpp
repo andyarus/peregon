@@ -24,6 +24,7 @@ struct Sent {
 struct Reply {
     Time started, finished;
     QByteArray body;
+    Clock::duration writeOffset{};
 };
 
 // begin is position zero, ten seconds after UDP warm-up starts.

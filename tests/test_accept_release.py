@@ -38,7 +38,12 @@ class Evidence(unittest.TestCase):
     def test_minute_and_outages(self):
         minute = "".join(f"frame,{i},0,0,0\n" for i in range(101, 701))
         minute += "received=600 timely=600 held=50 received_held=50 timely_held=50 pairs=49\n"
+        minute += "http,requests=1200,slot_us=50000,latest_write_us=49999\n"
         self.check("load", minute)
+        for bad in (minute.replace("49999", "50000"), minute.replace("1200", "1199"),
+                    minute.split("http,")[0]):
+            with self.assertRaises(ValueError):
+                self.check("load", bad)
         with self.assertRaises(ValueError):
             self.check("load", minute.replace("received=600", "received=0"))
         with self.assertRaises(ValueError):
@@ -48,6 +53,10 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check("history", minute)
         outages = "".join(f"outage,{i},0\n" for i in range(1, 11)) + "outages=10 worst_us=1500000"
+        outage_http = "http,requests=120,slot_us=50000,latest_write_us=1234\n"
+        with self.assertRaises(ValueError):
+            self.check("outages-load", outage_http * 9 + outages)
+        outages = outage_http * 10 + outages
         self.check("outages-load", outages)
         with self.assertRaises(ValueError):
             self.check("outages-load", outages.replace("outage,1,", "outage,2,"))
@@ -55,6 +64,7 @@ class Evidence(unittest.TestCase):
     def test_dynamic_shutdown(self):
         minute = "".join(f"frame,{i},0,0,0\n" for i in range(101, 701))
         minute += "received=600 timely=600 held=50 received_held=50 timely_held=50 pairs=49\n"
+        minute += "http,requests=1200,slot_us=50000,latest_write_us=11999\n"
         closing = ("shutdown,pending=158,queued=401,saved=401,elapsed_us=22910000,"
                    "expired=0,visible=0,http_running=0,done=1,unsaved=0,sqlite=ready\n")
         for name in ("dynamic", "dynamic-small"):

@@ -157,6 +157,11 @@ Transitions checkHttp(const Trace &trace, const std::vector<Reply> &replies, Mod
                 && http.lost != Time{} && http.lost < trace.accepted[5]
                 && trace.accepted[5] <= http.restored && http.restored < trace.released,
                 "HTTP did not cover loss and recovery during the delay");
+    Clock::duration latest{};
+    for (const auto &reply : replies)
+        latest = std::max(latest, reply.writeOffset);
+    std::printf("http,requests=%d,slot_us=50000,latest_write_us=%lld\n", int(replies.size()),
+                micros(Time{latest}, Time{}));
     return http;
 }
 
@@ -623,6 +628,15 @@ struct HistoryProbe {
     }
 };
 
+// After the observation window, keep the last published revision available
+// until the HTTP thread returns. Neither the client nor server uses GUI events.
+// Running additional ticks here could turn the end of a trial into a new loss.
+void waitForLastResponse(const std::future<std::vector<Reply>> &client)
+{
+    if (client.valid())
+        require(client.wait_for(2s) == std::future_status::ready, "Final HTTP response timed out");
+}
+
 void runMinute(Mode mode, QSize size = {1280, 720})
 {
     DisplaySamples samples(mode, size);
@@ -696,6 +710,7 @@ void runMinute(Mode mode, QSize size = {1280, 720})
                     "Missing warm-up card");
         }
     }
+    waitForLastResponse(client);
     stopPanel(run, mode == Mode::dynamic ? &writes : nullptr);
     require(!trace.missingCard, "Expected event card missing on a measured transfer");
     const auto sent = sender.get();
@@ -982,6 +997,7 @@ Clock::duration runOutage(const DisplaySamples &samples, unsigned number, bool l
         client = std::async(std::launch::async, pollStatus, run.httpPort(), begin, 120);
     while (Clock::now() < begin + 6s)
         QTest::qWait(2);
+    waitForLastResponse(client);
     stopPanel(run);
     const auto sent = sender.get();
     require(sent.size() == outageFrames && !trace.repeated
@@ -1062,6 +1078,7 @@ int main(int argc, char **argv)
         else
             throw std::runtime_error("Use calibrate, baseline, baseline-small, load, dynamic, dynamic-small, history, history-small, outage-check, outages or outages-load");
     } catch (const std::exception &error) {
+        std::fflush(stdout);
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
     }

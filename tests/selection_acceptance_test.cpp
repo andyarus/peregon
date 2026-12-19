@@ -205,6 +205,8 @@ struct Panel {
     QString text(const char *name) const
     {
         auto *label = item(name);
+        if (!label->isVisible())
+            std::fprintf(stderr, "Hidden label %s at selection %d\n", name, chosenIndex);
         CHECK(label->isVisible());
         return label->property("text").toString();
     }
@@ -277,8 +279,10 @@ struct Panel {
             QWheelEvent wheel(point, window.mapToGlobal(point), {0, delta}, {0, delta < 0 ? -120 : 120},
                               Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
             QCoreApplication::sendEvent(&window, &wheel);
-            render();
         }
+        // A newly published journal may still be waiting for its first
+        // transfer even when the requested row requires no scrolling.
+        render();
         const auto y = (index + 0.5) * pitch - root->property("offset").toReal();
         CHECK(y > 0 && y < list->height());
         const auto target = list->mapToScene({20, y}).toPoint();
@@ -301,6 +305,7 @@ struct Panel {
         }
         CHECK(hits == 1);
         QTest::mousePress(&window, Qt::LeftButton, Qt::NoModifier, target, 0);
+        CHECK(list->property("pressedKey").toString() == expected.key);
         chosen = expected;
         chosenIndex = index;
         QTest::mouseRelease(&window, Qt::LeftButton, Qt::NoModifier, target, 0);

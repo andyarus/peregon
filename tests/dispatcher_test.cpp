@@ -1,0 +1,356 @@
+#include "dispatcher.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <optional>
+
+namespace {
+using namespace peregon;
+using namespace std::chrono_literals;
+
+#define CHECK(condition) do { if (!(condition)) { \
+    std::fprintf(stderr, "dispatcher_test.cpp:%d: %s\n", __LINE__, #condition); \
+    std::exit(EXIT_FAILURE); \
+} } while (false)
+
+TelemetryInput frame(unsigned number, unsigned speed = 420)
+{
+    return {number, 1, speed, 60, -25, 480, 3100, 850, false};
+}
+
+struct Harness final : InputSource {
+    mutable InputTime now{5s};
+    std::chrono::milliseconds delay{};
+    std::chrono::milliseconds decode_delay{};
+    mutable std::deque<Sample> queue;
+    mutable unsigned slow_empty{};
+    std::chrono::milliseconds empty_delay{1500};
+    bool arrives_during_poll{};
+    mutable std::optional<Sample> current;
+    mutable unsigned polls{}, decoded{};
+    unsigned takes{};
+    bool poll_error{}, fail_empty{};
+    ReadStatus status = ReadStatus::taken;
+    TripModel model{1};
+    Dispatcher dispatcher{*this, model, [this] { return now; }};
+    const InputStats &stats = dispatcher.stats();
+    const TripSnapshot &view = model.snapshot();
+
+    InputTime openedAt() const override { return InputTime{5s}; }
+
+    QueueState poll() const override
+    {
+        ++polls;
+        if (poll_error || (fail_empty && queue.empty())) return QueueState::error;
+        if (queue.empty() && slow_empty) {
+            --slow_empty;
+            now += empty_delay;
+            if (arrives_during_poll) queue.push_back(frame(42));
+            return QueueState::empty;
+        }
+        return queue.empty() ? QueueState::empty : QueueState::available;
+    }
+
+    ReadStatus take() override
+    {
+        CHECK(!queue.empty());
+        ++takes;
+        now += delay;
+        current.reset();
+        if (status == ReadStatus::taken) current = queue.front();
+        if (status != ReadStatus::error) queue.pop_front();
+        return status;
+    }
+
+    Sample decode() const override
+    {
+        CHECK(current);
+        ++decoded;
+        now += decode_delay;
+        const auto sample = *current;
+        current.reset();
+        return sample;
+    }
+
+    void accept(unsigned number)
+    {
+        queue.push_back(frame(number));
+        CHECK(dispatcher.service(Trigger::ready) == Next::idle);
+        CHECK(view.frame_number == number && stats.last_accepted == now);
+    }
+};
+
+void pause_boundary(std::chrono::milliseconds gap, bool during_take, Trigger first)
+{
+    Harness h;
+    if (during_take) {
+        h.accept(41);
+        h.delay = gap;
+    } else {
+        h.now += gap;
+    }
+    const auto previous = h.stats.last_accepted;
+    h.queue.push_back(frame(42, 0));
+    CHECK(h.dispatcher.service(first) == Next::idle);
+    CHECK(h.queue.empty());
+    if (gap < 1500ms) {
+        CHECK(h.view.frame_number == 42 && h.view.speed_tenths_kmh == 0);
+        CHECK(h.stats.last_accepted == h.now && h.stats.discarded_pause == 0);
+    } else {
+        CHECK(h.stats.discarded_pause == 1 && h.stats.last_accepted == previous);
+        CHECK(h.decoded == unsigned(during_take) && h.view.accepted_frames == h.decoded);
+        CHECK(during_take ? h.view.frame_number == 41 : !h.view.frame_number);
+    }
+    h.delay = 0ms;
+    CHECK(h.dispatcher.service(first == Trigger::tick ? Trigger::ready : Trigger::tick) == Next::idle);
+    h.accept(43);
+}
+
+void batches(unsigned count, bool bad_crc = false)
+{
+    Harness h;
+    h.accept(41);
+    h.now += 250ms;
+    for (unsigned i = 1; i <= count; ++i) h.queue.push_back(frame(41 + i));
+    if (bad_crc) h.queue[31] = InputFailure::crc;
+    for (unsigned done = 0; done < count;) {
+        const auto trigger = done ? Trigger::continuation : Trigger::ready;
+        done = std::min(count, done + 32);
+        CHECK(h.dispatcher.service(trigger) == (done == count ? Next::idle : Next::more));
+        CHECK(h.queue.size() == count - done && h.decoded == done + 1);
+        CHECK(h.view.frame_number == 41 + done - (bad_crc && done == 32));
+        CHECK(h.view.accepted_frames == done + 1 - bad_crc && h.view.rejected.crc == bad_crc);
+        CHECK(h.stats.discarded_pause == 0 && h.stats.discarded_error == 0);
+    }
+}
+
+void empty_after_pause()
+{
+    Harness h;
+    h.accept(41);
+    h.now += 2100ms;
+    CHECK(h.dispatcher.service(Trigger::tick) == Next::idle);
+    CHECK(h.stats.discarded_pause == 0 && h.polls == 3);
+    h.accept(42);
+    CHECK(h.view.accepted_frames == 2);
+}
+
+void delayed_decode(std::chrono::milliseconds gap, bool waiting)
+{
+    Harness h;
+    h.accept(41);
+    h.now += 100ms;
+    const auto read_at = h.now;
+    h.decode_delay = gap;
+    h.queue.push_back(frame(42));
+    if (waiting) h.queue.push_back(frame(43));
+    CHECK(h.dispatcher.service(Trigger::ready) == Next::idle);
+    const bool skipped = waiting && gap >= 1500ms;
+    const bool accepted_next = waiting && !skipped;
+    CHECK(h.stats.last_accepted == (accepted_next ? read_at + gap : read_at));
+    CHECK(h.view.frame_number == (accepted_next ? 43 : 42));
+    CHECK(h.stats.discarded_pause == skipped && h.decoded == 2u + accepted_next);
+    CHECK(h.queue.empty());
+    h.decode_delay = 0ms;
+    h.now += 1ms;
+    h.accept(44);
+    CHECK(h.stats.discarded_pause == skipped);
+}
+
+void delayed_empty()
+{
+    for (auto gap : {1499ms, 1500ms, 2100ms}) {
+        for (bool arrives : {false, true}) {
+            Harness h;
+            h.accept(41);
+            const auto start = h.now;
+            h.slow_empty = 1;
+            h.empty_delay = gap;
+            h.arrives_during_poll = arrives;
+            CHECK(h.dispatcher.service(Trigger::tick) == Next::idle);
+            CHECK(h.stats.discarded_pause == (arrives && gap >= 1500ms));
+            CHECK(h.decoded == 1 && h.stats.last_accepted == start);
+            h.now += 1ms;
+            if (arrives && gap < 1500ms) {
+                CHECK(h.queue.size() == 1);
+                CHECK(h.dispatcher.service(Trigger::ready) == Next::idle);
+                CHECK(h.view.frame_number == 42 && h.stats.last_accepted == h.now);
+            }
+            CHECK(h.queue.empty());
+            h.accept(43);
+        }
+    }
+    Harness h;
+    h.slow_empty = 2;
+    CHECK(h.dispatcher.service(Trigger::tick) == Next::more);
+    CHECK(h.polls == 2 && h.slow_empty == 0);
+    h.queue.push_back(frame(42));
+    CHECK(h.dispatcher.service(Trigger::continuation) == Next::idle);
+    CHECK(h.decoded == 0 && h.stats.discarded_pause == 1);
+    h.accept(43);
+}
+
+void failure_categories()
+{
+    for (auto reason : {InputFailure::length, InputFailure::signature, InputFailure::version,
+                        InputFailure::flags, InputFailure::crc, InputFailure::range}) {
+        Harness h;
+        h.accept(41);
+        const auto start = h.now;
+        h.now += 100ms;
+        h.queue.push_back(reason);
+        CHECK(h.dispatcher.service(Trigger::ready) == Next::idle);
+        CHECK(h.view.frame_number == 41 && h.view.accepted_frames == 1);
+        CHECK(h.stats.last_accepted == start && !h.stats.fault && !h.stats.failures);
+        const auto &r = h.view.rejected;
+        CHECK(r.length == (reason == InputFailure::length));
+        CHECK(r.signature == (reason == InputFailure::signature));
+        CHECK(r.version == (reason == InputFailure::version));
+        CHECK(r.flags == (reason == InputFailure::flags));
+        CHECK(r.crc == (reason == InputFailure::crc));
+        CHECK(r.range == (reason == InputFailure::range));
+        CHECK(!r.duplicate && !r.session && !r.old_or_ambiguous);
+        h.now += 100ms;
+        h.accept(42);
+    }
+}
+
+void rejected_samples()
+{
+    Harness h;
+    h.accept(41);
+    const auto start = h.now;
+    auto foreign = frame(42, 0);
+    foreign.session = 2;
+    auto invalid = frame(42, 0);
+    invalid.distance_m.reset();
+    for (const auto &input : {frame(40, 0), frame(41u + 0x80000000u, 0),
+                              frame(41, 0), foreign, invalid, frame(42, 1601)}) {
+        h.now += 100ms;
+        h.queue.push_back(input);
+        CHECK(h.dispatcher.service(Trigger::ready) == Next::idle);
+        CHECK(h.view.accepted_frames == 1 && h.stats.last_accepted == start);
+        CHECK(h.view.frame_number == 41 && h.view.speed_tenths_kmh == 420);
+    }
+    const auto &r = h.view.rejected;
+    CHECK(r.old_or_ambiguous == 2 && r.duplicate == 1 && r.session == 1);
+    CHECK(r.length == 1 && r.range == 1);
+    h.now += 100ms;
+    h.accept(42);
+}
+
+void correction()
+{
+    Harness h;
+    h.accept(41);
+    const auto start = h.now;
+    h.now += 100ms;
+    h.queue = {InputFailure::length, InputFailure::crc, frame(41)};
+    CHECK(h.dispatcher.service(Trigger::ready) == Next::idle);
+    CHECK(h.view.frame_number == 41 && h.view.speed_tenths_kmh == 420);
+    CHECK(h.view.rejected.length == 1 && h.view.rejected.crc == 1 && h.view.rejected.duplicate == 1);
+    CHECK(h.stats.last_accepted == start && !h.stats.fault && h.stats.failures == 0);
+    h.now = start + 1498ms;
+    h.delay = 1ms;
+    h.queue = {InputFailure::crc, frame(42, 0)};
+    CHECK(h.dispatcher.service(Trigger::ready) == Next::idle);
+    CHECK(h.view.accepted_frames == 2 && h.view.frame_number == 42);
+    CHECK(h.view.speed_tenths_kmh == 0 && h.view.rejected.crc == 2);
+    CHECK(h.stats.last_accepted == start + 1500ms);
+}
+
+void failure(bool paused, ReadStatus status)
+{
+    Harness h;
+    h.accept(41);
+    const auto start = h.now;
+    h.now += paused ? 1500ms : 100ms;
+    for (unsigned n = 42; n <= 74; ++n) h.queue.push_back(frame(n, 0));
+    if (paused) {
+        CHECK(h.dispatcher.service(Trigger::tick) == Next::more);
+        CHECK(h.stats.discarded_pause == 32 && h.queue.size() == 1 && h.decoded == 1);
+    }
+    h.status = status;
+    h.poll_error = status == ReadStatus::taken;
+    const bool removed = status == ReadStatus::error_after_take;
+    CHECK(h.dispatcher.service(paused ? Trigger::continuation : Trigger::ready) == Next::retry);
+    CHECK(h.stats.fault && h.stats.failures == 1 && h.decoded == 1);
+    CHECK(h.queue.size() == (paused ? 1u : 33u) - removed);
+    CHECK(h.stats.discarded_pause == (paused ? 32u + removed : 0u));
+    CHECK(h.stats.discarded_error == (!paused && removed));
+    const auto polls = h.polls, takes = h.takes;
+    CHECK(h.dispatcher.service(Trigger::ready) == Next::retry);
+    CHECK(h.dispatcher.service(Trigger::continuation) == Next::retry);
+    CHECK(h.polls == polls && h.takes == takes && h.stats.failures == 1);
+    h.now += 25ms;
+    h.poll_error = true;
+    CHECK(h.dispatcher.service(Trigger::tick) == Next::retry);
+    CHECK(h.stats.failures == 2 && h.stats.fault && h.takes == takes);
+    h.now += paused ? 25ms : 1500ms;
+    h.poll_error = false;
+    h.status = ReadStatus::taken;
+    if (!paused && !removed) {
+        CHECK(h.dispatcher.service(Trigger::tick) == Next::more);
+        CHECK(h.stats.fault && h.stats.discarded_error == 32 && h.queue.size() == 1);
+        CHECK(h.dispatcher.service(Trigger::continuation) == Next::idle);
+    } else {
+        CHECK(h.dispatcher.service(Trigger::tick) == Next::idle);
+    }
+    CHECK(h.queue.empty() && !h.stats.fault && h.stats.failures == 2);
+    CHECK(h.stats.discarded_pause == (paused ? 33 : 0));
+    CHECK(h.stats.discarded_error == (paused ? 0 : 33));
+    CHECK(h.view.frame_number == 41 && h.view.accepted_frames == 1 && h.decoded == 1);
+    CHECK(h.stats.last_accepted == start && h.view.speed_tenths_kmh == 420);
+    const auto &r = h.view.rejected;
+    CHECK(!r.length && !r.signature && !r.version && !r.flags && !r.crc && !r.range);
+    CHECK(!r.session && !r.duplicate && !r.old_or_ambiguous);
+    h.accept(75);
+    CHECK(h.stats.failures == 2 && h.stats.discarded_pause + h.stats.discarded_error == 33);
+}
+
+void unconfirmed_empty_and_stop()
+{
+    Harness h;
+    h.fail_empty = true;
+    CHECK(h.dispatcher.service(Trigger::ready) == Next::retry);
+    h.queue.push_back(InputFailure::length);
+    h.now += 25ms;
+    CHECK(h.dispatcher.service(Trigger::tick) == Next::retry);
+    CHECK(h.stats.discarded_error == 1 && h.stats.failures == 2 && h.stats.fault);
+    CHECK(h.decoded == 0 && h.view.rejected.length == 0 && !h.stats.last_accepted);
+    h.dispatcher.stop();
+    const auto polls = h.polls;
+    h.fail_empty = false;
+    h.queue.push_back(frame(1));
+    for (auto trigger : {Trigger::ready, Trigger::continuation, Trigger::tick})
+        CHECK(h.dispatcher.service(trigger) == Next::idle);
+    CHECK(h.polls == polls && h.queue.size() == 1 && !h.view.frame_number);
+}
+} // namespace
+
+int main()
+{
+    for (auto gap : {1499ms, 1500ms}) {
+        pause_boundary(gap, false, Trigger::ready);
+        pause_boundary(gap, true, Trigger::ready);
+    }
+    for (auto gap : {1499ms, 1500ms, 2100ms}) {
+        delayed_decode(gap, false);
+        delayed_decode(gap, true);
+    }
+    pause_boundary(1500ms, false, Trigger::tick);
+    for (auto count : {32u, 33u, 65u}) batches(count);
+    batches(33, true);
+    empty_after_pause();
+    delayed_empty();
+    failure_categories();
+    rejected_samples();
+    correction();
+    for (bool paused : {false, true})
+        for (auto status : {ReadStatus::taken, ReadStatus::error, ReadStatus::error_after_take})
+            failure(paused, status);
+    unconfirmed_empty_and_stop();
+}

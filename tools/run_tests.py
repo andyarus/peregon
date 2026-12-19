@@ -8,11 +8,11 @@ import xml.etree.ElementTree as ET
 
 
 def verify(suite, *, core_only, full):
-    required = {"decoder.frame_crc", "model.startup", "simulator.protocol"}
+    required = {"decoder.frame_crc", "model.startup", "input.dispatcher", "simulator.protocol"}
     if full and not core_only:
         required.add("simulator.acceptance")
     if not core_only:
-        required.add("panel.startup")
+        required.update({"input.udp", "input.loop", "panel.startup"})
 
     passed = set()
     for case in suite.findall("testcase"):

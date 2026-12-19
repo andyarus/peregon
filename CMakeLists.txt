@@ -20,6 +20,10 @@ target_include_directories(peregon_decoder PUBLIC core/decoder)
 add_library(peregon_model STATIC core/model/trip.cpp)
 target_include_directories(peregon_model PUBLIC core/model)
 
+add_library(peregon_input STATIC core/input/dispatcher.cpp)
+target_include_directories(peregon_input PUBLIC core/input)
+target_link_libraries(peregon_input PUBLIC peregon_model)
+
 if(BUILD_TESTING)
     find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
 
@@ -30,6 +34,10 @@ if(BUILD_TESTING)
     add_executable(model_test tests/model_test.cpp)
     target_link_libraries(model_test PRIVATE peregon_model)
     add_test(NAME model.startup COMMAND model_test)
+
+    add_executable(dispatcher_test tests/dispatcher_test.cpp)
+    target_link_libraries(dispatcher_test PRIVATE peregon_input)
+    add_test(NAME input.dispatcher COMMAND dispatcher_test)
 
     add_test(
         NAME simulator.protocol
@@ -50,6 +58,17 @@ endif()
 if(PEREGON_WITH_QT)
     find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Core Gui Qml Quick Network Sql)
 
+    add_library(peregon_input_loop STATIC transport/input_loop.cpp)
+    target_include_directories(peregon_input_loop PUBLIC transport)
+    target_link_libraries(peregon_input_loop PUBLIC peregon_input Qt6::Core)
+
+    add_library(peregon_udp STATIC transport/udp_source.cpp)
+    target_include_directories(peregon_udp PUBLIC transport)
+    target_link_libraries(peregon_udp PUBLIC peregon_input Qt6::Network PRIVATE peregon_decoder)
+    if(WIN32)
+        target_link_libraries(peregon_udp PRIVATE ws2_32)
+    endif()
+
     add_library(peregon_panel OBJECT app/panel.cpp)
     target_include_directories(peregon_panel PUBLIC app)
     target_link_libraries(peregon_panel PUBLIC Qt6::Quick PRIVATE peregon_model)
@@ -60,6 +79,15 @@ if(PEREGON_WITH_QT)
 
     if(BUILD_TESTING)
         find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Test)
+        add_executable(udp_source_test tests/udp_source_test.cpp)
+        target_link_libraries(udp_source_test PRIVATE peregon_udp)
+        add_test(NAME input.udp COMMAND udp_source_test)
+
+        add_executable(input_loop_test tests/input_loop_test.cpp)
+        target_link_libraries(input_loop_test PRIVATE peregon_input_loop peregon_udp)
+        add_test(NAME input.loop COMMAND input_loop_test)
+        set_tests_properties(input.udp input.loop PROPERTIES TIMEOUT 30)
+
         add_executable(panel_test tests/panel_test.cpp)
         target_link_libraries(panel_test PRIVATE peregon_panel Qt6::Test)
         add_test(NAME panel.startup COMMAND panel_test)

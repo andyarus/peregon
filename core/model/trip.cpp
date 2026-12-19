@@ -43,6 +43,8 @@ void TripModel::record(EventType type)
     journal_.push_front(event);
     if (journal_.size() > 200)
         journal_.pop_back();
+    if (sink_)
+        sink_(journal_.front());
 }
 
 void TripModel::advance(InputTime time)

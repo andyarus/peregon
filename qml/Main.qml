@@ -4,11 +4,20 @@ import QtQuick
 Rectangle {
     id: window
     required property var snapshot
+    signal historyAction(string action)
     property bool dayTheme: false
     property bool diagnostics: false
     readonly property bool effectiveLive: snapshot.live
+    readonly property bool shuttingDown: !!snapshot.shuttingDown
+    readonly property var history: snapshot.history && snapshot.history.available !== undefined
+                                   ? snapshot.history : null
 
-    property var rows: []
+    property var currentRows: []
+    property var historyRows: []
+    property bool historyOpen: false
+    property string historyGeneration: ""
+    property string historyPage: ""
+    readonly property var rows: historyOpen ? historyRows : currentRows
     property var selection: null
     property bool trackTransfers: false
     property var presented: null
@@ -17,7 +26,7 @@ Rectangle {
     function framePresented() {
         const area = diagnostics ? listGesture : overviewGesture
         const origin = area.mapToItem(window, 0, 0)
-        presented = { rows: rows, offset: offset, generation: viewGeneration,
+        presented = { rows: diagnostics ? rows : currentRows, offset: offset, generation: viewGeneration,
                       enabled: area.visible, left: origin.x, top: origin.y,
                       width: area.width, height: area.height }
     }
@@ -31,10 +40,35 @@ Rectangle {
     onDiagnosticsChanged: viewGeneration++
     onJournalOpenChanged: {
         viewGeneration++
-        if (!journalOpen) {
+        if (!journalOpen && historyOpen) {
+            switchSource(false)
+        } else if (!journalOpen) {
             closeCard()
             offset = 0
         }
+    }
+    function switchSource(useHistory) {
+        if (historyOpen === useHistory) return
+        viewGeneration++
+        closeCard()
+        offset = 0
+        historyOpen = useHistory
+        historyGeneration = ""
+        historyPage = ""
+        historyRows = []
+        if (!snapshot.shuttingDown) historyAction(useHistory ? "open" : "close")
+    }
+    function updateHistory(state) {
+        if (!historyOpen || !state || !state.open) return
+        // A hidden page can change while a press is in progress on the overview.
+        if (diagnostics && (historyGeneration !== state.generation || historyPage !== state.page))
+            viewGeneration++
+        historyGeneration = state.generation
+        if (historyPage === state.page) return
+        // The controller advances page only when it replaces the displayed copy.
+        historyPage = state.page
+        historyRows = Array.from(state.rows, row => Object.assign({}, row))
+        offset = 0
     }
     function findKey(collection, key) {
         if (key.length) {
@@ -47,8 +81,13 @@ Rectangle {
         return Math.max(0, Math.min(lastOffset, value))
     }
     function updateJournal(incoming) {
-        if (rows.length === incoming.length &&
-            (!incoming.length || rows[0].key === incoming[0].key)) return
+        if (currentRows.length === incoming.length &&
+            (!incoming.length || currentRows[0].key === incoming[0].key)) return
+        const updated = Array.from(incoming, row => Object.assign({}, row))
+        if (historyOpen) {
+            currentRows = updated
+            return
+        }
         const first = Math.floor(offset / rowHeight)
         const last = Math.min(rows.length, Math.ceil((offset + journal.height) / rowHeight))
         let next = 0
@@ -64,28 +103,37 @@ Rectangle {
             }
             if (position >= 0) next = offset + (position - i) * rowHeight
         }
-        rows = Array.from(incoming, row => Object.assign({}, row))
+        currentRows = updated
         offset = limitScroll(next)
     }
     onSnapshotChanged: {
-        if (snapshot && snapshot.events && rows !== undefined)
-            updateJournal(snapshot.events)
+        if (!snapshot || currentRows === undefined) return
+        if (snapshot.shuttingDown) {
+            journalOpen = false
+            return
+        }
+        if (snapshot.events) updateJournal(snapshot.events)
+        updateHistory(snapshot.history)
     }
-    Component.onCompleted: updateJournal(snapshot.events)
+    Component.onCompleted: {
+        updateJournal(snapshot.events)
+        historyOpen = !!(history && history.open && journalOpen && !shuttingDown)
+        updateHistory(history)
+    }
     function closeCard() {
         selection = null
         cardText.scrollY = 0
     }
     function selectRow(row, overview) {
-        if (!row) return
-        const position = findKey(rows, row.key)
-        if (position < 0 && !trackTransfers) return
+        if (!row || shuttingDown) return
+        if (!trackTransfers && findKey(overview ? currentRows : rows, row.key) < 0) return
+        if (overview && historyOpen) switchSource(false)
         journalOpen = true
         selection = Object.assign({}, row)
         cardText.scrollY = 0
         if (overview) {
             diagnostics = true
-            offset = limitScroll(position * rowHeight)
+            offset = limitScroll(findKey(currentRows, row.key) * rowHeight)
         }
     }
 
@@ -113,7 +161,9 @@ Rectangle {
             onPressed: mouse => { y0 = mouse.y; at = pane.displayedY }
             onPositionChanged: mouse => { if (pressed && pane.maxY > 0) pane.moveTo(at + y0 - mouse.y) }
             onWheel: wheel => {
-                if (pane.maxY > 0) pane.moveTo(pane.displayedY - (wheel.pixelDelta.y || wheel.angleDelta.y / 3))
+                // A wheel step must not skip a line in a two-line error pane.
+                const step = Math.min(40, Math.max(1, pane.height - 18))
+                if (pane.maxY > 0) pane.moveTo(pane.displayedY - (wheel.pixelDelta.y || wheel.angleDelta.y * step / 120))
             }
         }
     }
@@ -128,7 +178,7 @@ Rectangle {
         property real lastY
         property bool dragged
         function at(x, y) {
-            let source = window.rows
+            let source = overview ? window.currentRows : window.rows
             let top = window.offset
             let w = width
             let h = height
@@ -215,6 +265,7 @@ Rectangle {
         width: 144
         height: 42
         radius: 7
+        opacity: enabled ? 1 : 0.65
         color: mouse.pressed ? window.lineColor : window.cardColor
         border.color: window.lineColor
         Label { anchors.centerIn: parent; text: action.label; font.pixelSize: 16 }
@@ -278,6 +329,8 @@ Rectangle {
     }
 
     Row {
+        id: settings
+        visible: !window.shuttingDown
         anchors.right: parent.right
         anchors.rightMargin: window.margin
         y: 15
@@ -294,6 +347,19 @@ Rectangle {
         }
     }
 
+    Label {
+        objectName: "storageWarning"
+        x: brand.x + brand.width + 18
+        width: settings.x - x - 18
+        height: 75
+        visible: !window.shuttingDown && text.length > 0
+        text: window.snapshot.storageWarning || ""
+        color: window.warningColor
+        font.pixelSize: 15
+        wrapMode: Text.Wrap
+        verticalAlignment: Text.AlignVCenter
+    }
+
     Rectangle {
         x: window.margin
         y: 75
@@ -302,8 +368,30 @@ Rectangle {
         color: window.lineColor
     }
 
+    Column {
+        visible: window.shuttingDown
+        anchors.centerIn: parent
+        spacing: 18
+        Label {
+            objectName: "shutdownStatus"
+            text: window.snapshot.shutdownDone ? "Запись журнала завершена" : "Завершение записи журнала…"
+            font.pixelSize: 26
+        }
+        Label {
+            objectName: "shutdownUnsaved"
+            text: "Несохранённых событий: " + window.snapshot.unsaved
+            color: Number(window.snapshot.unsaved) > 0 ? window.warningColor : window.mutedColor
+        }
+        Label {
+            objectName: "shutdownClose"
+            visible: !!window.snapshot.shutdownDone && Number(window.snapshot.unsaved) > 0
+            text: "Чтобы выйти, ещё раз нажмите × в заголовке окна."
+        }
+    }
+
     Item {
         id: instruments
+        visible: !window.shuttingDown
         x: window.margin
         y: 90
         width: parent.width - window.margin * 2
@@ -391,6 +479,7 @@ Rectangle {
 
     Item {
         id: lower
+        visible: !window.shuttingDown
         x: window.margin
         y: instruments.y + instruments.height + 12
         width: parent.width - window.margin * 2
@@ -403,25 +492,30 @@ Rectangle {
             AlarmChip { key: "speedAlarm"; width: (parent.width - 12) / 2; active: window.snapshot.speedAlarm; confirmed: window.effectiveLive && window.snapshot.speedConfirmed; title: "Превышение скорости" }
             AlarmChip { key: "doorsAlarm"; width: (parent.width - 12) / 2; active: window.snapshot.doorsAlarm; confirmed: window.effectiveLive && window.snapshot.doorsConfirmed; title: "Двери открыты в движении" }
         }
-        Label {
-            id: sourceStatus
-            objectName: "sourceStatus"
+        ScrollPane {
+            id: sourcePane
             y: 49
             width: parent.width
-            height: implicitHeight
-            text: window.snapshot.udpOpen
-                  ? "UDP 127.0.0.1:" + window.snapshot.udpPort
-                    + (window.snapshot.inputFault ? "  ·  ! Сбой операций входа" : "")
-                  : "Ошибка приёма · UDP 127.0.0.1:" + window.snapshot.udpPort
-                    + " · " + window.snapshot.udpError
-            color: window.snapshot.udpOpen && !window.snapshot.inputFault ? window.mutedColor : window.warningColor
-            font.pixelSize: 15
-            wrapMode: Text.WrapAnywhere
+            extent: sourceStatus.height
+            height: window.history ? Math.min(36, extent) : extent
+            Label {
+                id: sourceStatus
+                objectName: "sourceStatus"
+                width: parent.width
+                text: window.snapshot.udpOpen
+                      ? "UDP 127.0.0.1:" + window.snapshot.udpPort
+                        + (window.snapshot.inputFault ? "  ·  ! Сбой операций входа" : "")
+                      : "Ошибка приёма · UDP 127.0.0.1:" + window.snapshot.udpPort
+                        + " · " + window.snapshot.udpError
+                color: window.snapshot.udpOpen && !window.snapshot.inputFault ? window.mutedColor : window.warningColor
+                font.pixelSize: 15
+                wrapMode: Text.WrapAnywhere
+            }
         }
 
         Item {
             x: 0
-            y: sourceStatus.y + sourceStatus.height + 5
+            y: sourcePane.y + sourcePane.height + 5
             width: parent.width
             height: parent.height - y
             visible: !window.diagnostics
@@ -437,16 +531,16 @@ Rectangle {
                     width: parent.width - 32
                     height: parent.height - y - 10
                     Repeater {
-                        model: Math.min(4, window.rows.length)
+                        model: Math.min(4, window.currentRows.length)
                         Rectangle {
                             id: tile
                             required property int index
-                            readonly property var row: window.rows[index] || null
+                            readonly property var row: window.currentRows[index] || null
                             x: index * (width + 18)
                             width: (overviewList.width - 54) / 4
                             height: overviewList.height
                             radius: 5
-                            color: window.selection && row && row.key === window.selection.key
+                            color: !window.historyOpen && window.selection && row && row.key === window.selection.key
                                    ? window.lineColor : window.pageColor
                             Label {
                                 objectName: "summaryEvent" + tile.index
@@ -459,7 +553,7 @@ Rectangle {
                         }
                     }
                     Label {
-                        visible: !window.rows.length
+                        visible: !window.currentRows.length
                         text: "Событий текущего запуска пока нет"
                         color: window.mutedColor
                         font.pixelSize: 15
@@ -470,22 +564,35 @@ Rectangle {
         }
         Item {
             id: details
-            y: sourceStatus.y + sourceStatus.height + 5
+            y: sourcePane.y + sourcePane.height + 5
             width: parent.width
             height: parent.height - y
             visible: window.diagnostics
             Label {
                 objectName: "diagnosticsTitle"
-                text: "Текущий запуск · ревизия " + window.snapshot.revision
-                font.pixelSize: 17
+                text: (window.historyOpen ? "История" : "Текущий запуск")
+                      + " · ревизия " + window.snapshot.revision
+                font.pixelSize: window.history ? 15 : 17
             }
             Label {
-                x: Math.round(parent.width * 0.44)
+                x: Math.round(parent.width * (window.history ? 0.36 : 0.44))
                 objectName: "accepted"
                 text: "Принято кадров: " + window.snapshot.accepted
-                font.pixelSize: 16
+                font.pixelSize: window.history ? 14 : 16
             }
             ActionButton {
+                id: sourceButton
+                objectName: "historySource"
+                visible: !!window.history && window.journalOpen
+                enabled: !!window.history && window.history.available
+                anchors.right: journalButton.left
+                anchors.rightMargin: 8
+                width: 184; height: 32
+                label: window.historyOpen ? "Текущий запуск" : enabled ? "История" : "История недоступна"
+                onActivated: window.switchSource(!window.historyOpen)
+            }
+            ActionButton {
+                id: journalButton
                 objectName: "toggleJournal"
                 anchors.right: parent.right
                 width: 180; height: 32
@@ -495,14 +602,59 @@ Rectangle {
             Label {
                 objectName: "latest"
                 y: 24
-                text: "Последнее событие запуска · " + (window.rows.length
-                      ? "#" + window.rows[0].sequence + " " + window.rows[0].title : "—")
+                text: "Последнее событие запуска · " + (window.currentRows.length
+                      ? "#" + window.currentRows[0].sequence + " " + window.currentRows[0].title : "—")
                 font.pixelSize: 14
                 color: window.accentColor
             }
+            ActionButton {
+                objectName: "historyRefresh"
+                visible: window.historyOpen
+                anchors.right: sourceButton.right
+                y: 38; width: sourceButton.width; height: 32
+                label: "Обновить"
+                onActivated: {
+                    window.viewGeneration++
+                    window.historyAction("refresh")
+                }
+            }
+            ActionButton {
+                objectName: "historyNext"
+                visible: window.historyOpen
+                enabled: window.historyOpen && window.history && window.history.canNext
+                anchors.right: journalButton.right
+                y: 38; width: journalButton.width; height: 32
+                label: "Далее"
+                onActivated: window.historyAction("next")
+            }
+            ScrollPane {
+                id: historyMessage
+                visible: window.historyOpen
+                y: 42
+                width: sourceButton.x - 8
+                height: 34
+                extent: historyStatus.height
+                Label {
+                    id: historyStatus
+                    objectName: "historyStatus"
+                    width: parent.width
+                    font.pixelSize: 14
+                    wrapMode: Text.Wrap
+                    color: window.history && window.history.error ? window.warningColor : window.mutedColor
+                    text: {
+                        const state = window.history
+                        if (!window.historyOpen || !state) return ""
+                        const wait = state.loading || !state.open ? "Чтение истории…" : ""
+                        if (state.error) return (wait ? wait + "  " : "") + "Ошибка чтения истории: " + state.error
+                        if (wait) return wait
+                        return state.end ? "Конец истории" : "На странице: " + window.rows.length
+                    }
+                    onTextChanged: historyMessage.scrollY = 0
+                }
+            }
             Rectangle {
                 id: services
-                y: 49
+                y: window.historyOpen ? 76 : 49
                 width: Math.floor(details.width * 0.265)
                 height: details.height - y
                 color: window.cardColor
@@ -516,9 +668,7 @@ Rectangle {
                             ["UDP", window.snapshot.udpOpen ? "Работает" : "Ошибка привязки"],
                             ["Вход", !window.snapshot.udpOpen ? "Отключён" : window.snapshot.inputFault
                                 ? "Сбой операций" : "Работает"],
-                            ["HTTP", window.snapshot.httpStatus],
-                            ["SQLite", window.snapshot.sqliteStatus],
-                            ["Несохранено", window.snapshot.unsaved]
+                            ["HTTP", window.snapshot.httpStatus]
                         ]
                         Label {
                             required property var modelData
@@ -527,6 +677,28 @@ Rectangle {
                             color: window.mutedColor
                             font.pixelSize: 14
                         }
+                    }
+                    ScrollPane {
+                        id: sqliteDetails
+                        width: parent.width
+                        extent: sqliteLabel.height
+                        height: Math.min(34, extent)
+                        Label {
+                            id: sqliteLabel
+                            objectName: "serviceSQLite"
+                            width: parent.width
+                            text: "SQLite: " + window.snapshot.sqliteStatus
+                            color: window.snapshot.storageWarning ? window.warningColor : window.mutedColor
+                            font.pixelSize: 14
+                            wrapMode: Text.Wrap
+                            onTextChanged: sqliteDetails.scrollY = 0
+                        }
+                    }
+                    Label {
+                        objectName: "serviceНесохранено"
+                        text: "Несохранено: " + window.snapshot.unsaved
+                        color: Number(window.snapshot.unsaved) > 0 ? window.warningColor : window.mutedColor
+                        font.pixelSize: 14
                     }
                 }
                 ScrollPane {
@@ -574,8 +746,9 @@ Rectangle {
                 onHeightChanged: window.offset = window.limitScroll(window.offset)
                 Label {
                     x: 10; y: 8
-                    visible: window.rows.length === 0
-                    text: "Текущий журнал пуст"
+                    visible: window.rows.length === 0 && (!window.historyOpen
+                             || (window.history && window.history.end && !window.history.error))
+                    text: window.historyOpen ? "История пуста" : "Текущий журнал пуст"
                     color: window.mutedColor
                     font.pixelSize: 15
                 }
@@ -645,7 +818,11 @@ Rectangle {
                     }
                     Label {
                         objectName: "cardOrigin"
-                        text: window.selection ? "Текущий запуск · На момент события" : ""
+                        width: parent.width
+                        wrapMode: Text.Wrap
+                        text: !window.selection ? "" : window.historyOpen
+                              ? "История · На момент события · Копия при чтении"
+                              : "Текущий запуск · На момент события"
                         font.pixelSize: 14
                     }
                     Label {
@@ -659,7 +836,7 @@ Rectangle {
                     Label {
                         objectName: "outside"
                         visible: window.outside
-                        text: window.outside ? "Вне текущего журнала" : ""
+                        text: !window.outside ? "" : window.historyOpen ? "Вне страницы" : "Вне текущего журнала"
                         color: window.warningColor
                         font.pixelSize: 14
                     }

@@ -36,8 +36,9 @@ void Presentation::publish(const peregon::TripModel &model, const peregon::Input
         return;
     const auto &state = model.snapshot();
     deadline_.reset();
-    if (state.connection == peregon::Connection::live)
+    if (!source.storage.closing && state.connection == peregon::Connection::live)
         deadline_ = model.lastAccepted().value() + peregon::freshness_limit;
+    finalReady_ = source.storage.done;
     update_panel(view_, state, stats, source, model.journal());
     redraw();
 }
@@ -94,6 +95,7 @@ void Presentation::transfer()
         return;
     }
     store_.flush(area);
+    finalShown_ = finalReady_;
     ++transfers_;
     QMetaObject::invokeMethod(view_.rootObject(), "framePresented", Qt::DirectConnection);
 }
@@ -115,6 +117,10 @@ bool Presentation::event(QEvent *event)
         }
         return true;
     case QEvent::Close:
+        if (allowClose && !allowClose()) {
+            event->ignore();
+            return true;
+        }
         stop();
         break;
     default:

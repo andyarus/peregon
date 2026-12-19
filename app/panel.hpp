@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dispatcher.hpp"
+#include "storage_status.hpp"
 
 #include <QString>
 
@@ -11,6 +12,7 @@ struct PanelSourceStatus {
     unsigned port{45454};
     QString error;
     std::uint64_t revision{};
+    StorageStatus storage;
 };
 
 [[nodiscard]] bool load_panel(QQuickView &view, const peregon::TripSnapshot &snapshot,

@@ -19,7 +19,9 @@ public:
     void publish(const peregon::TripModel &, const peregon::InputStats &,
                  const PanelSourceStatus &);
     void stop();
+    std::function<bool()> allowClose;
     QQuickView &scene() { return view_; }
+    [[nodiscard]] bool finalStatusShown() const { return finalShown_; }
     [[nodiscard]] std::uint64_t transfers() const { return transfers_; }
 
 protected:
@@ -39,6 +41,8 @@ private:
     std::optional<peregon::InputTime> deadline_;
     std::uint64_t generation_{};
     std::uint64_t transfers_{};
+    bool finalReady_{};
+    bool finalShown_{};
     bool pending_{};
     bool stopped_{true};
 };

@@ -145,27 +145,36 @@ struct Panel : QQuickView {
         state.insert(QVariantMap{{"page", "2"}, {"rows", rows.mid(50)}, {"canNext", false}, {"end", true}});
         update_panel(*this, model.snapshot(), {}, source, model.journal());
         const auto other = width() == 1024 ? QSize(1920, 1080) : QSize(1024, 768);
+        // A larger pane can reveal the whole text. In that case there is
+        // no wheel action, but shrinking it must restore the reading point.
+        qreal saved = 0;
         for (auto target : {other, original}) {
             auto *pane = visible("cardScroll");
             const auto top = [&] {
                 return -visible("cardBody")->mapToItem(pane, QPointF{}).y();
             };
             const auto half = int(pane->property("maxY").toReal() / 2);
-            if (half > 0) {
+            if (half > 0 && !saved) {
                 const auto pos = pane->mapToScene(pane->boundingRect().center()).toPoint();
                 QWheelEvent wheel(pos, mapToGlobal(pos), {0, -half}, {0, -120},
                                   Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
                 QCoreApplication::sendEvent(this, &wheel);
-                CHECK(qAbs(top() - half) < 0.01);
+                saved = half;
             }
+            const auto checkPosition = [&] {
+                const auto maximum = pane->property("maxY").toReal();
+                CHECK(qAbs(pane->property("scrollY").toReal() - saved) < 0.01);
+                CHECK(qAbs(top() - qMin(saved, maximum)) < 0.01);
+            };
+            checkPosition();
             click("themeButton");
-            CHECK(qAbs(top() - half) < 0.01);
+            checkPosition();
             resize(target);
             render(target);
-            CHECK(qAbs(top() - qMin(qreal(half), pane->property("maxY").toReal())) < 0.01);
+            checkPosition();
             CHECK(text("outside") == "Вне страницы" && text("cardKey") == key && text("cardBody") == body);
-            scroll("cardBody");
         }
+        scroll("cardBody");
         action("historyRefresh", "refresh");
         auto *card = visible("card");
         click("closeCard");
@@ -203,7 +212,8 @@ int main(int argc, char **argv)
         }
         const QString error(256, QChar(0x0428));
         PanelSourceStatus source{udp, 45454, udp ? QString{} : error};
-        source.storage.history = {{"available", true}, {"open", false}};
+        source.storage.history = {{"available", true}, {"open", false}, {"canNext", false},
+                                  {"end", false}, {"loading", false}, {"error", ""}};
         source.storage.sqliteStatus = "Готово";
         if (http) source.httpStatus = "127.0.0.1:45455";
         view.resize(size);

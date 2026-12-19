@@ -15,6 +15,7 @@
 
 #include <array>
 #include <chrono>
+#include <functional>
 
 namespace {
 
@@ -97,11 +98,13 @@ bool testPresentation()
     TripModel model(65535, {});
     unsigned checks = 0;
     PanelSourceStatus source{true, 45454, {}};
-    Presentation window([&] {
+    std::function<void()> recheck;
+    Presentation window([&recheck] { recheck(); }, [&now] { return now; });
+    recheck = [&] {
         ++checks;
         model.advance(now);
         window.publish(model, {}, source);
-    }, [&] { return now; });
+    };
     if (!window.start(model, source))
         return false;
     window.show();

@@ -4,7 +4,8 @@ name: CI
 # Fast проверяет четыре корневых документа. В ссылках и изображениях Markdown
 # проверяется наличие файла в Git. Кодовые примеры, заголовки ссылок, внешние
 # URI, параметры и фрагменты не входят в сравнение. Проверяйте якоря вручную.
-# Ссылки на каталоги не поддерживаются. Для изображения проверяются его файл
+# Ссылки на каталоги и корни подмодулей не поддерживаются. У символической
+# ссылки проверяется сама запись в Git. Для изображения проверяются его файл
 # и ссылка вокруг него. Вложенная разметка в описании остаётся обычным текстом.
 # Имя сравнивается буквально и после одного декодирования процентов. Пробел
 # обозначайте %20, а буквальное сочетание %20 записывайте как %2520.
@@ -75,8 +76,17 @@ jobs:
           def paths(*args):
               return set(git(*args).split('\0')) - {''}
 
+          def index_paths(entries):
+              tracked, files = set(), set()
+              for entry in entries:
+                  metadata, name = entry.split('\t', 1)
+                  tracked.add(name)
+                  if not metadata.startswith('160000 '):  # A gitlink points to a commit.
+                      files.add(name)
+              return tracked, files
+
           docs = {'AGENTS.md', 'ARCHITECTURE.md', 'README.md', 'SPECIFICATION.md'}
-          tracked = paths('ls-files', '-z')
+          tracked, link_files = index_paths(paths('ls-files', '--stage', '-z'))
           base = os.environ['BASE']
           if not base or base == '0' * 40:
               base = git('hash-object', '-t', 'tree', '/dev/null').strip()
@@ -117,7 +127,13 @@ jobs:
               return missing
 
           # CI regression cases. Do not let a parser change silently ignore links.
+          sample_paths, sample_files = index_paths([
+              '100644 abc 0\tguide.md', '100755 abc 0\tbin/run', '160000 def 0\tlibs/dep',
+          ])
+          if sample_paths != {'guide.md', 'bin/run', 'libs/dep'}:
+              raise SystemExit('Index path check regression')
           for sample, files, expected in [
+              ('[guide](guide.md) [tool](bin/run) [dep](libs/dep)', sample_files, {'libs/dep'}),
               ('[spec](SPECIFICATION.md "Spec")', {'SPECIFICATION.md'}, set()),
               ('[a](my%20file.md#intro)', {'my file.md'}, set()),
               ('[a](my%20file.md)', {'my%20file.md'}, set()),
@@ -157,7 +173,7 @@ jobs:
               text = file.read_text('utf-8')
               if not text.strip():
                   raise SystemExit(f'Missing or empty document: {name}')
-              broken = missing_links(text, tracked)
+              broken = missing_links(text, link_files)
               if broken:
                   raise SystemExit(f'Broken relative link in {name}: {sorted(broken)!r} '
                                    '(expected a tracked file, directories unsupported)')

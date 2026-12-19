@@ -73,13 +73,13 @@ if(PEREGON_WITH_QT)
         target_link_libraries(peregon_udp PRIVATE ws2_32)
     endif()
 
-    add_library(peregon_panel OBJECT app/panel.cpp)
+    add_library(peregon_panel OBJECT app/panel.cpp app/presentation.cpp)
     target_include_directories(peregon_panel PUBLIC app)
-    target_link_libraries(peregon_panel PUBLIC Qt6::Quick PRIVATE peregon_model)
+    target_link_libraries(peregon_panel PUBLIC Qt6::Quick peregon_input)
     qt_add_resources(peregon_panel panel PREFIX "/" FILES qml/Main.qml)
 
     add_executable(peregon app/main.cpp)
-    target_link_libraries(peregon PRIVATE peregon_panel)
+    target_link_libraries(peregon PRIVATE peregon_panel peregon_input_loop peregon_udp)
 
     if(BUILD_TESTING)
         find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Test)
@@ -93,7 +93,7 @@ if(PEREGON_WITH_QT)
         set_tests_properties(input.udp input.loop PROPERTIES TIMEOUT 30)
 
         add_executable(panel_test tests/panel_test.cpp)
-        target_link_libraries(panel_test PRIVATE peregon_panel Qt6::Test)
+        target_link_libraries(panel_test PRIVATE peregon_panel peregon_input_loop peregon_udp Qt6::Test)
         add_test(NAME panel.startup COMMAND panel_test)
         set_tests_properties(panel.startup PROPERTIES TIMEOUT 30
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")

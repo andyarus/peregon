@@ -31,6 +31,8 @@ struct InputStats {
     std::uint64_t discarded_error{};
     std::uint64_t failures{};
     bool fault{};
+
+    bool operator==(const InputStats &) const = default;
 };
 
 enum class Trigger { ready, tick, continuation };

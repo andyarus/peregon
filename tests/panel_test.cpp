@@ -1,35 +1,404 @@
-#include "panel.hpp"
+#include "presentation.hpp"
+
+#include <QEvent>
+#include <QSGRendererInterface>
+#include "input_loop.hpp"
+#include "udp_source.hpp"
 
 #include <QGuiApplication>
+#include <QElapsedTimer>
+#include <QHostAddress>
 #include <QQuickItem>
 #include <QQuickView>
 #include <QTest>
+#include <QUdpSocket>
+
+#include <array>
+#include <chrono>
+
+namespace {
+
+using namespace std::chrono_literals;
+
+peregon::TelemetryInput frame(std::uint32_t number, std::uint16_t speed,
+                              std::uint16_t limit, std::int16_t effort,
+                              std::uint16_t pressure, std::uint16_t voltage,
+                              std::uint16_t distance, bool doors)
+{
+    return {.frame_number = number,
+            .session = 1,
+            .speed_tenths_kmh = speed,
+            .speed_limit_kmh = limit,
+            .effort_percent = effort,
+            .pressure_kpa = pressure,
+            .voltage_v = voltage,
+            .distance_m = distance,
+            .doors_open = doors};
+}
+
+QQuickItem *visualItem(QQuickItem *root, const QString &name)
+{
+    if (root->objectName() == name)
+        return root;
+    for (auto *child : root->childItems())
+        if (auto *found = visualItem(child, name))
+            return found;
+    return nullptr;
+}
+
+bool checkText(QQuickView &view, const char *name, const QString &expected)
+{
+    const auto *item = visualItem(view.rootObject(), QString::fromUtf8(name));
+    if (!item || !item->isVisible() || item->property("text").toString() != expected) {
+        qCritical() << name << "expected visible text" << expected
+                    << "actual" << (item ? item->property("text") : QVariant{});
+        return false;
+    }
+    return true;
+}
+
+bool render(QQuickView &view, const QSize size, bool day, bool diagnostics)
+{
+    view.resize(size);
+    view.rootObject()->setProperty("dayTheme", day);
+    view.rootObject()->setProperty("diagnostics", diagnostics);
+    QCoreApplication::processEvents();
+    const auto image = view.grabWindow();
+    if (view.size() != size || image.isNull()) {
+        qCritical() << "render failed" << size << day << diagnostics
+                    << view.size() << image.size();
+        return false;
+    }
+    if (diagnostics && !checkText(view, "diagnosticsTitle",
+                                  QStringLiteral("Текущий запуск · ревизия 0")))
+        return false;
+    if (diagnostics && !checkText(view, "diagnosticEvent0",
+                                  QStringLiteral("#2 Двери открыты в движении")))
+        return false;
+    return true;
+}
+
+bool click(QQuickView &view, const char *name)
+{
+    auto *item = visualItem(view.rootObject(), QString::fromUtf8(name));
+    if (!item || !item->isVisible())
+        return false;
+    const auto point = item->mapToScene({item->width() / 2, item->height() / 2}).toPoint();
+    QTest::mouseClick(&view, Qt::LeftButton, Qt::NoModifier, point);
+    QCoreApplication::processEvents();
+    return true;
+}
+
+bool testPresentation()
+{
+    using namespace peregon;
+    const auto zero = InputTime{};
+    auto now = zero;
+    TripModel model(65535, {});
+    unsigned checks = 0;
+    PanelSourceStatus source{true, 45454, {}};
+    Presentation window([&] {
+        ++checks;
+        model.advance(now);
+        window.publish(model, {}, source);
+    }, [&] { return now; });
+    if (!window.start(model, source))
+        return false;
+    window.show();
+    if (!QTest::qWaitForWindowExposed(&window))
+        return false;
+    auto &scene = window.scene();
+    const auto transfer = [&] {
+        QEvent event(QEvent::UpdateRequest);
+        QCoreApplication::sendEvent(&window, &event);
+    };
+    const auto send = [&](std::uint32_t number, std::uint16_t speed) {
+        auto input = frame(number, speed, 60, -100, 1000, 5000, 65535, true);
+        input.session = 65535;
+        if (model.ingest(input, now) != IngestResult::accepted)
+            return false;
+        window.publish(model, {}, source);
+        return true;
+    };
+
+    if (!send(UINT32_MAX, 1600))
+        return false;
+    const auto original = window.transfers();
+    transfer();
+    if (window.transfers() != original + 1
+        || !checkText(scene, "frame", QStringLiteral("4294967295"))
+        || !checkText(scene, "session", QStringLiteral("Сеанс 65535")))
+        return false;
+    auto foreign = frame(0, 0, 60, 0, 480, 3000, 0, false);
+    if (model.ingest(foreign, now) != IngestResult::session)
+        return false;
+    now += 100ms;
+    if (!send(0, 0))
+        return false;
+    now = zero + 1599ms;
+    model.advance(now);
+    window.publish(model, {}, source);
+    QTest::qWait(25); // Frozen input clock. Wall time must not expire this frame.
+    auto before = window.transfers();
+    transfer();
+    if (window.transfers() != before + 1
+        || !checkText(scene, "status", QStringLiteral("На связи"))
+        || !checkText(scene, "speed", QStringLiteral("0,0"))
+        || !checkText(scene, "doors", QStringLiteral("Открыты"))
+        || !checkText(scene, "summaryEvent1",
+                      QStringLiteral("#4\nОстановка с открытыми дверями\nкадр 0")))
+        return false;
+    // A repaint before the next input tick must not extend the frame's deadline.
+    scene.rootObject()->setProperty("dayTheme", true);
+    before = window.transfers();
+    now = zero + 1600ms;
+    transfer();
+    now += 1ms;
+    transfer();
+    if (window.transfers() != before || checks != 0)
+        return false;
+    QCoreApplication::processEvents();
+    transfer();
+    if (checks != 1 || window.transfers() <= before
+        || !checkText(scene, "status", QStringLiteral("Нет связи"))
+        || !checkText(scene, "speed", QStringLiteral("—"))
+        || !checkText(scene, "frame", QStringLiteral("0"))
+        || model.journal().front().type != EventType::lost
+        || model.journal().size() != 6)
+        return false;
+    if (!send(1, 420))
+        return false;
+    now += 1500ms;
+    transfer();
+    if (!send(2, 430))
+        return false;
+    const auto events = model.journal().size();
+    QCoreApplication::processEvents();
+    transfer();
+    if (checks != 2 || model.journal().size() != events
+        || !checkText(scene, "speed", QStringLiteral("43,0")))
+        return false;
+
+    auto *button = scene.rootObject()->findChild<QQuickItem *>(QStringLiteral("screenButton"));
+    if (!button)
+        return false;
+    QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier,
+                      button->mapToScene(QPointF(10, 10)).toPoint());
+    if (!scene.rootObject()->property("diagnostics").toBool()
+        || !checkText(scene, "accepted", QStringLiteral("Принято кадров: 4")))
+        return false;
+
+    now += 1501ms;
+    transfer();
+    before = window.transfers();
+    window.stop();
+    QCoreApplication::processEvents();
+    transfer();
+    return checks == 2 && window.transfers() == before;
+}
+
+} // namespace
 
 int main(int argc, char *argv[])
 {
     QGuiApplication app(argc, argv);
-    QQuickView view;
-    if (!load_panel(view)) {
+    QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+    if (!testPresentation()) {
+        qCritical("Presentation boundary test failed");
         return 1;
     }
+    const auto start = peregon::InputTime{};
+    peregon::RunId run{};
+    peregon::TripModel model(1, run);
+    PanelSourceStatus source{true, 45454, {}};
+    QQuickView view;
+    if (!load_panel(view, model.snapshot(), {}, source, model.journal()))
+        return 1;
 
+    view.resize(1280, 720);
     view.show();
     if (!QTest::qWaitForWindowExposed(&view) || view.grabWindow().isNull()) {
         qCritical("No rendered frame");
         return 1;
     }
+    if (!checkText(view, "session", QStringLiteral("Сеанс 1"))
+        || !checkText(view, "status", QStringLiteral("Ожидание данных"))
+        || !checkText(view, "speed", QStringLiteral("—"))
+        || !checkText(view, "sourceStatus", QStringLiteral("UDP 127.0.0.1:45454")))
+        return 1;
 
-    const auto check = [&](const char *name, const QString &expected) {
-        const auto *item = view.rootObject()->findChild<QQuickItem *>(QString::fromLatin1(name));
-        if (!item || !item->isVisible() || item->property("text").toString() != expected) {
-            qCritical() << name << "expected visible text" << expected;
+    if (model.ingest(frame(41, 523, 60, 25, 480, 3100, 850, false), start)
+        != peregon::IngestResult::accepted)
+        return 1;
+    update_panel(view, model.snapshot(), {}, source, model.journal());
+    QCoreApplication::processEvents();
+    if (view.grabWindow().isNull()
+        || !checkText(view, "speed", QStringLiteral("52,3"))
+        || !checkText(view, "limit", QStringLiteral("Лимит  60  км/ч"))
+        || !checkText(view, "effort", QStringLiteral("Тяга 25 %"))
+        || !checkText(view, "pressure", QStringLiteral("480  кПа"))
+        || !checkText(view, "voltage", QStringLiteral("3100  В"))
+        || !checkText(view, "distance", QStringLiteral("850  м"))
+        || !checkText(view, "doors", QStringLiteral("Закрыты")))
+        return 1;
+    if (model.ingest(frame(42, 748, 80, -30, 515, 3201, 750, true), start + 100ms)
+        != peregon::IngestResult::accepted)
+        return 1;
+
+    if (!click(view, "screenButton")
+        || !view.rootObject()->property("diagnostics").toBool()
+        || !click(view, "themeButton")
+        || !view.rootObject()->property("dayTheme").toBool()
+        || !click(view, "screenButton")
+        || view.rootObject()->property("diagnostics").toBool())
+        return 1;
+    update_panel(view, model.snapshot(), {}, source, model.journal());
+    QCoreApplication::processEvents();
+    if (view.grabWindow().isNull()
+        || !checkText(view, "status", QStringLiteral("На связи"))
+        || !checkText(view, "speed", QStringLiteral("74,8"))
+        || !checkText(view, "limit", QStringLiteral("Лимит  80  км/ч"))
+        || !checkText(view, "effort", QStringLiteral("Торможение 30 %"))
+        || !checkText(view, "pressure", QStringLiteral("515  кПа"))
+        || !checkText(view, "voltage", QStringLiteral("3201  В"))
+        || !checkText(view, "distance", QStringLiteral("750  м"))
+        || !checkText(view, "doors", QStringLiteral("Открыты"))
+        || !checkText(view, "frame", QStringLiteral("42"))
+        || !checkText(view, "doorsAlarm", QStringLiteral("!  Двери открыты в движении"))
+        || !checkText(view, "speedAlarm", QStringLiteral("✓  Превышение скорости")))
+        return 1;
+
+    for (const auto size : {QSize{1024, 768}, QSize{1280, 720}, QSize{1920, 1080}})
+        for (const bool day : {false, true})
+            for (const bool diagnostics : {false, true})
+                if (!render(view, size, day, diagnostics))
+                    return 1;
+
+    if (model.ingest(frame(43, 523, 60, 25, 480, 3100, 850, false), start + 200ms)
+        != peregon::IngestResult::accepted)
+        return 1;
+    update_panel(view, model.snapshot(), {}, source, model.journal());
+    if (view.grabWindow().isNull()
+        || !checkText(view, "speed", QStringLiteral("52,3"))
+        || !checkText(view, "frame", QStringLiteral("43"))
+        || !checkText(view, "limit", QStringLiteral("Лимит  60  км/ч"))
+        || !checkText(view, "effort", QStringLiteral("Тяга 25 %"))
+        || !checkText(view, "pressure", QStringLiteral("480  кПа"))
+        || !checkText(view, "voltage", QStringLiteral("3100  В"))
+        || !checkText(view, "distance", QStringLiteral("850  м"))
+        || !checkText(view, "doors", QStringLiteral("Закрыты"))
+        || !checkText(view, "doorsAlarm", QStringLiteral("✓  Двери открыты в движении")))
+        return 1;
+
+    if (model.ingest(frame(44, 748, 80, -30, 515, 3201, 750, true), start + 300ms)
+        != peregon::IngestResult::accepted)
+        return 1;
+    update_panel(view, model.snapshot(), {}, source, model.journal());
+    model.advance(start + 1800ms);
+    update_panel(view, model.snapshot(), {}, source, model.journal());
+    QCoreApplication::processEvents();
+    if (!view.rootObject()->property("dayTheme").toBool()
+        || !view.rootObject()->property("diagnostics").toBool()
+        || !checkText(view, "frame", QStringLiteral("44"))
+        || !checkText(view, "accepted", QStringLiteral("Принято кадров: 4"))
+        || !checkText(view, "status", QStringLiteral("Нет связи"))
+        || !checkText(view, "speed", QStringLiteral("—")))
+        return 1;
+
+    view.rootObject()->setProperty("diagnostics", false);
+    QCoreApplication::processEvents();
+    if (!checkText(view, "doorsAlarm",
+                   QStringLiteral("!  Двери открыты в движении · не подтверждено")))
+        return 1;
+
+    peregon::InputStats fault{};
+    fault.fault = true;
+    fault.failures = 12;
+    fault.discarded_pause = 10;
+    fault.discarded_error = 11;
+    auto rejected = model.snapshot();
+    rejected.rejected = {.length = 1, .signature = 2, .version = 3, .flags = 4,
+                         .crc = 5, .range = 6, .session = 7, .duplicate = 8,
+                         .old_or_ambiguous = 9};
+    const auto checkCounters = [&](bool zero) {
+        QCoreApplication::processEvents();
+        if (view.grabWindow().isNull())
             return false;
+        const std::array<const char *, 12> names{
+            "counterДлина", "counterСигнатура", "counterВерсия", "counterФлаги",
+            "counterCRC", "counterДиапазон", "counterСеанс", "counterДубликаты",
+            "counterСтарые", "counterПосле паузы", "counterПосле ошибки", "counterСбои входа"};
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            if (!checkText(view, names[i], QString::number(zero ? 0 : int(i + 1))))
+                return false;
         }
         return true;
     };
-    if (!check("session", QStringLiteral("Сеанс 1"))
-        || !check("status", QStringLiteral("Ожидание данных"))
-        || !check("speed", QStringLiteral("—"))) {
-        return 1;
+    update_panel(view, rejected, fault, source, model.journal());
+    for (const bool diagnostics : {false, true}) {
+        view.rootObject()->setProperty("diagnostics", diagnostics);
+        if (!checkText(view, "sourceStatus",
+                       QStringLiteral("UDP 127.0.0.1:45454  ·  ! Сбой операций входа")))
+            return 1;
     }
+    if (!checkCounters(false))
+        return 1;
+    update_panel(view, model.snapshot(), {}, source, model.journal());
+    if (!checkCounters(true)
+        || !checkText(view, "sourceStatus", QStringLiteral("UDP 127.0.0.1:45454")))
+        return 1;
+    source.open = false;
+    source.error = QString(256, QChar(0x0428));
+    update_panel(view, peregon::initial_snapshot(), {}, source);
+    for (const auto size : {QSize{1024, 768}, QSize{1280, 720}, QSize{1920, 1080}}) {
+        view.resize(size);
+        QCoreApplication::processEvents();
+        if (view.grabWindow().isNull()
+            || !checkText(view, "serviceВход", QStringLiteral("Вход: Отключён"))
+            || !checkText(view, "accepted", QStringLiteral("Принято кадров: 0")))
+            return 1;
+        const auto find = [&](const QString &name) {
+            return view.rootObject()->findChild<QQuickItem *>(name);
+        };
+        const auto *error = find(QStringLiteral("sourceStatus"));
+        const auto *title = find(QStringLiteral("diagnosticsTitle"));
+        const auto *grid = find(QStringLiteral("counters"));
+        if (!error || !title || !grid
+            || !error->property("text").toString().contains(source.error)
+            || error->mapRectToScene(error->boundingRect()).bottom()
+                > title->mapRectToScene(title->boundingRect()).top()
+            || grid->mapRectToScene(grid->boundingRect()).bottom() > view.height())
+            return 1;
+    }
+
+    peregon::TripModel udp_model(1, run);
+    peregon::UdpSource udp(0);
+    if (!udp.isOpen())
+        return 1;
+    PanelSourceStatus udp_status{true, udp.port(), {}, 0};
+    peregon::InputLoop *loop_pointer = nullptr;
+    peregon::InputLoop loop(udp, udp_model, std::chrono::steady_clock::now, [&] {
+        ++udp_status.revision;
+        update_panel(view, udp_model.snapshot(), loop_pointer->stats(), udp_status,
+                     udp_model.journal());
+    });
+    loop_pointer = &loop;
+    udp.onReady(loop, [&loop] { loop.notify(); });
+    QUdpSocket sender;
+    const auto initial = QByteArray::fromHex(
+        "504701000000002901a4003c000f01620c1d03db000112ef");
+    if (sender.writeDatagram(initial, QHostAddress::LocalHost, udp.port()) != initial.size())
+        return 1;
+    QElapsedTimer wait;
+    wait.start();
+    while (wait.elapsed() < 2000) {
+        auto *speed_item = view.rootObject()->findChild<QQuickItem *>(QStringLiteral("speed"));
+        if (speed_item && speed_item->property("text").toString() == QStringLiteral("42,0"))
+            break;
+        QTest::qWait(10);
+    }
+    if (!checkText(view, "speed", QStringLiteral("42,0"))
+        || !checkText(view, "status", QStringLiteral("На связи")))
+        return 1;
+    loop.stop();
 }

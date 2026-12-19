@@ -4,8 +4,9 @@
 
 namespace peregon {
 
-InputLoop::InputLoop(InputSource &source, TripModel &model, std::function<InputTime()> now)
-    : dispatcher_(source, model, std::move(now)), timer_(this)
+InputLoop::InputLoop(InputSource &source, TripModel &model, std::function<InputTime()> now,
+                     std::function<void()> changed)
+    : dispatcher_(source, model, std::move(now)), changed_(std::move(changed)), timer_(this)
 {
     timer_.setTimerType(Qt::PreciseTimer);
     connect(&timer_, &QTimer::timeout, this, [this] { schedule(Trigger::tick); });
@@ -34,6 +35,8 @@ void InputLoop::schedule(Trigger trigger)
         const auto request = *pending_;
         pending_.reset();
         const auto next = dispatcher_.service(request);
+        if (changed_)
+            changed_();
         blocked_ = next == Next::retry;
         if (next == Next::more)
             schedule(Trigger::continuation);

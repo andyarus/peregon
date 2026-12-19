@@ -84,6 +84,8 @@ struct RejectionCounters {
     std::uint64_t session{};
     std::uint64_t duplicate{};
     std::uint64_t old_or_ambiguous{};
+
+    bool operator==(const RejectionCounters &) const = default;
 };
 
 struct TripSnapshot {
@@ -102,6 +104,8 @@ struct TripSnapshot {
     std::optional<bool> doors_open;
     std::uint64_t accepted_frames{};
     RejectionCounters rejected;
+
+    bool operator==(const TripSnapshot &) const = default;
 };
 
 [[nodiscard]] TripSnapshot initial_snapshot();

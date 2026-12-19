@@ -6,8 +6,8 @@ from tools.run_tests import verify
 
 class CTestReportTest(unittest.TestCase):
     def setUp(self):
-        self.suite = ET.Element("testsuite", tests="8")
-        for name in ("decoder.frame_crc", "model.startup", "input.dispatcher",
+        self.suite = ET.Element("testsuite", tests="9")
+        for name in ("decoder.frame_crc", "model.startup", "model.events", "input.dispatcher",
                      "simulator.protocol", "input.udp", "input.loop",
                      "simulator.acceptance", "panel.startup"):
             ET.SubElement(self.suite, "testcase", name=name, status="run")
@@ -17,14 +17,14 @@ class CTestReportTest(unittest.TestCase):
         for case in list(self.suite):
             if case.get("name") in {"simulator.acceptance", "panel.startup", "input.udp", "input.loop"}:
                 self.suite.remove(case)
-        self.suite.set("tests", "4")
+        self.suite.set("tests", "5")
         verify(self.suite, core_only=True, full=True)
         with self.assertRaises(ValueError):
             verify(self.suite, core_only=False, full=True)
 
     def test_fast_may_exclude_acceptance(self):
         self.suite.remove(self.suite[-2])
-        self.suite.set("tests", "7")
+        self.suite.set("tests", "8")
         verify(self.suite, core_only=False, full=False)
         with self.assertRaises(ValueError):
             verify(self.suite, core_only=False, full=True)
@@ -40,18 +40,21 @@ class CTestReportTest(unittest.TestCase):
             verify(self.suite, core_only=False, full=True)
 
     def test_partial_report_and_duplicate(self):
-        self.suite.set("tests", "9")
+        self.suite.set("tests", "10")
         with self.assertRaises(ValueError):
             verify(self.suite, core_only=False, full=True)
         ET.SubElement(self.suite, "testcase", name="model.startup", status="run")
         with self.assertRaises(ValueError):
             verify(self.suite, core_only=False, full=True)
 
-    def test_missing_input_test(self):
-        for name in ("input.dispatcher", "input.udp", "input.loop"):
+    def test_missing_required_test(self):
+        for name in ("model.events", "input.dispatcher", "input.udp", "input.loop"):
             suite = ET.fromstring(ET.tostring(self.suite))
             suite.remove(suite.find(f"testcase[@name='{name}']"))
             suite.set("tests", str(len(suite)))
             for full in (True, False):
                 with self.subTest(name=name, full=full), self.assertRaisesRegex(ValueError, name):
                     verify(suite, core_only=False, full=full)
+            if name in {"model.events", "input.dispatcher"}:
+                with self.subTest(name=name, core=True), self.assertRaisesRegex(ValueError, name):
+                    verify(suite, core_only=True, full=True)

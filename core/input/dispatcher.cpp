@@ -3,18 +3,17 @@
 #include <utility>
 
 namespace peregon {
-namespace {
-constexpr auto pause_limit = std::chrono::milliseconds{1500};
-}
 
 Dispatcher::Dispatcher(InputSource &source, TripModel &model, std::function<InputTime()> now)
     : source_(source), model_(model), now_(std::move(now)), last_service_(source.openedAt())
 {
+    stats_.last_accepted = model_.lastAccepted();
 }
 
 void Dispatcher::observe(InputTime time)
 {
-    if (drain_ == Drain::none && time - last_service_ >= pause_limit)
+    model_.advance(time);
+    if (drain_ == Drain::none && time - last_service_ >= freshness_limit)
         drain_ = Drain::pause;
     last_service_ = time;
 }
@@ -46,7 +45,15 @@ Next Dispatcher::service(Trigger trigger)
     if (wait_for_tick_ && trigger != Trigger::tick)
         return Next::retry;
     wait_for_tick_ = false;
+    const auto result = processBatch();
+    // A final probe or transition may have taken time. This check must not
+    // hide a gap in input servicing from the next batch.
+    model_.advance(now_());
+    return result;
+}
 
+Next Dispatcher::processBatch()
+{
     // Probe again after the 32nd unit. Only confirmed emptiness ends a drain.
     bool rechecked = false;
     unsigned count = 0;
@@ -62,7 +69,7 @@ Next Dispatcher::service(Trigger trigger)
             // The thread may have stalled on either side of the OS probe.
             // Confirm an old empty result again before admitting new input.
             const auto finished = now_();
-            const bool stalled = finished - last_service_ >= pause_limit;
+            const bool stalled = finished - last_service_ >= freshness_limit;
             observe(finished);
             if (stalled) {
                 if (rechecked)
@@ -90,9 +97,10 @@ Next Dispatcher::service(Trigger trigger)
 
         const auto sample = source_.decode();
         if (const auto *failure = std::get_if<InputFailure>(&sample))
-            (void)model_.reject(*failure);
-        else if (model_.ingest(std::get<TelemetryInput>(sample)) == IngestResult::accepted)
-            stats_.last_accepted = read_at;
+            (void)model_.reject(*failure, read_at);
+        else
+            (void)model_.ingest(std::get<TelemetryInput>(sample), read_at);
+        stats_.last_accepted = model_.lastAccepted();
     }
 }
 

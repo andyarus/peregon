@@ -1,6 +1,7 @@
 #include "trip.hpp"
 
 #include <stdexcept>
+#include <utility>
 
 namespace peregon {
 
@@ -20,17 +21,62 @@ TripSnapshot initial_snapshot()
             .rejected = {}};
 }
 
-TripModel::TripModel(std::uint16_t expected_session)
-    : snapshot_(initial_snapshot())
+TripModel::TripModel(std::uint16_t expected_session, RunId run_id, std::function<UtcTime()> utc)
+    : snapshot_(initial_snapshot()), run_id_(run_id), utc_(std::move(utc))
 {
     if (expected_session == 0) {
         throw std::invalid_argument("session must be from 1 to 65535");
     }
     snapshot_.session = expected_session;
+    if (!utc_)
+        throw std::invalid_argument("UTC clock is required");
 }
 
-IngestResult TripModel::ingest(const TelemetryInput &input)
+void TripModel::record(EventType type)
 {
+    Event event{run_id_, ++sequence_, snapshot_.session, utc_(), *snapshot_.frame_number, type, {}};
+    if (type == EventType::lost)
+        event.facts = LossFacts{*snapshot_.age, freshness_limit};
+    else
+        event.facts = FrameFacts{*snapshot_.speed_tenths_kmh, *snapshot_.speed_limit_kmh,
+                                 *snapshot_.doors_open};
+    journal_.push_front(event);
+    if (journal_.size() > 200)
+        journal_.pop_back();
+}
+
+void TripModel::advance(InputTime time)
+{
+    if (!last_accepted_)
+        return;
+    snapshot_.age = std::chrono::duration_cast<std::chrono::milliseconds>(time - *last_accepted_);
+    if (snapshot_.connection != Connection::live || *snapshot_.age < freshness_limit)
+        return;
+
+    snapshot_.connection = Connection::lost;
+    if (snapshot_.doors_alarm == Alarm::active) snapshot_.doors_alarm = Alarm::unconfirmed;
+    if (snapshot_.speed_alarm == Alarm::active) snapshot_.speed_alarm = Alarm::unconfirmed;
+    snapshot_.speed_tenths_kmh.reset();
+    snapshot_.speed_limit_kmh.reset();
+    snapshot_.effort_percent.reset();
+    snapshot_.pressure_kpa.reset();
+    snapshot_.voltage_v.reset();
+    snapshot_.distance_m.reset();
+    snapshot_.doors_open.reset();
+    record(EventType::lost);
+}
+
+void TripModel::updateAlarm(Alarm &state, bool enabled, EventType on, EventType off)
+{
+    const bool was_enabled = state != Alarm::inactive;
+    state = enabled ? Alarm::active : Alarm::inactive;
+    if (enabled != was_enabled)
+        record(enabled ? on : off);
+}
+
+IngestResult TripModel::ingest(const TelemetryInput &input, InputTime read_at)
+{
+    advance(read_at);
     if (!input.frame_number || !input.session || !input.speed_tenths_kmh
         || !input.speed_limit_kmh || !input.effort_percent || !input.pressure_kpa
         || !input.voltage_v || !input.distance_m || !input.doors_open) {
@@ -71,11 +117,24 @@ IngestResult TripModel::ingest(const TelemetryInput &input)
     snapshot_.distance_m = static_cast<std::uint16_t>(*input.distance_m);
     snapshot_.doors_open = *input.doors_open;
     ++snapshot_.accepted_frames;
+    last_accepted_ = read_at;
+    snapshot_.age = std::chrono::milliseconds::zero();
+    const auto previous = std::exchange(snapshot_.connection, Connection::live);
+    if (previous != Connection::live)
+        record(previous == Connection::waiting ? EventType::connected : EventType::restored);
+
+    const int speed = *snapshot_.speed_tenths_kmh;
+    const int limit = *snapshot_.speed_limit_kmh * 10;
+    updateAlarm(snapshot_.doors_alarm, *snapshot_.doors_open && speed > 0,
+                EventType::doors_on, EventType::doors_off);
+    const int threshold = snapshot_.speed_alarm == Alarm::inactive ? limit : limit - 10;
+    updateAlarm(snapshot_.speed_alarm, speed > threshold, EventType::speed_on, EventType::speed_off);
     return IngestResult::accepted;
 }
 
-IngestResult TripModel::reject(InputFailure failure)
+IngestResult TripModel::reject(InputFailure failure, InputTime read_at)
 {
+    advance(read_at);
     switch (failure) {
     case InputFailure::length:
         ++snapshot_.rejected.length;

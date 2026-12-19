@@ -1,10 +1,44 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <optional>
+#include <variant>
 
 namespace peregon {
+
+using InputTime = std::chrono::steady_clock::time_point;
+using UtcTime = std::chrono::system_clock::time_point;
+using RunId = std::array<std::uint8_t, 16>;
+inline constexpr auto freshness_limit = std::chrono::milliseconds{1500};
+
+enum class Connection { waiting, live, lost };
+enum class Alarm { inactive, active, unconfirmed };
+enum class EventType { connected, lost, restored, doors_on, doors_off, speed_on, speed_off };
+
+struct FrameFacts {
+    std::uint16_t speed_tenths_kmh;
+    std::uint16_t speed_limit_kmh;
+    bool doors_open;
+};
+
+struct LossFacts {
+    std::chrono::milliseconds age;
+    std::chrono::milliseconds threshold;
+};
+
+struct Event {
+    RunId run_id;
+    std::uint64_t sequence;
+    std::uint16_t session;
+    UtcTime utc;
+    std::uint32_t frame_number;
+    EventType type;
+    std::variant<FrameFacts, LossFacts> facts;
+};
 
 struct TelemetryInput {
     std::optional<std::uint64_t> frame_number;
@@ -54,6 +88,9 @@ struct RejectionCounters {
 
 struct TripSnapshot {
     std::uint16_t session;
+    Connection connection{Connection::waiting};
+    Alarm doors_alarm{Alarm::inactive};
+    Alarm speed_alarm{Alarm::inactive};
     std::optional<std::uint32_t> frame_number;
     std::optional<std::chrono::milliseconds> age;
     std::optional<std::uint16_t> speed_tenths_kmh;
@@ -71,14 +108,31 @@ struct TripSnapshot {
 
 class TripModel {
 public:
-    explicit TripModel(std::uint16_t expected_session);
+    // The owner supplies a new run ID for each launch, independently of UTC.
+    TripModel(std::uint16_t expected_session, RunId run_id,
+              std::function<UtcTime()> utc = std::chrono::system_clock::now);
+    TripModel(const TripModel &) = delete;
+    TripModel &operator=(const TripModel &) = delete;
 
-    [[nodiscard]] IngestResult ingest(const TelemetryInput &input);
-    [[nodiscard]] IngestResult reject(InputFailure failure);
+    // All timestamps come from the same monotonic clock, in processing order.
+    void advance(InputTime time);
+    [[nodiscard]] IngestResult ingest(const TelemetryInput &input, InputTime read_at);
+    [[nodiscard]] IngestResult reject(InputFailure failure, InputTime read_at);
+    // Working state on the model thread. Observers must take copies.
     [[nodiscard]] const TripSnapshot &snapshot() const noexcept;
+    [[nodiscard]] const std::deque<Event> &journal() const noexcept { return journal_; }
+    [[nodiscard]] std::optional<InputTime> lastAccepted() const noexcept { return last_accepted_; }
 
 private:
+    void record(EventType type);
+    void updateAlarm(Alarm &state, bool enabled, EventType on, EventType off);
+
     TripSnapshot snapshot_;
+    RunId run_id_;
+    std::function<UtcTime()> utc_;
+    std::optional<InputTime> last_accepted_;
+    std::uint64_t sequence_{};
+    std::deque<Event> journal_;
 };
 
 } // namespace peregon

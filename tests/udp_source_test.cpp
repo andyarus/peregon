@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -85,17 +86,17 @@ struct Loopback {
         const auto sample = source.decode();
         CHECK(source.poll() == QueueState::empty);
         if (auto failure = std::get_if<InputFailure>(&sample)) {
-            CHECK(model.reject(*failure) == expected);
+            CHECK(model.reject(*failure, source.openedAt()) == expected);
         } else {
             CHECK(expected == accepted || expected == session || expected == duplicate
                   || expected == old_or_ambiguous);
-            CHECK(model.ingest(std::get<TelemetryInput>(sample)) == expected);
+            CHECK(model.ingest(std::get<TelemetryInput>(sample), source.openedAt()) == expected);
         }
     }
 
     void reject(const QByteArray &wire, IngestResult reason, const QByteArray &fixed = stopped)
     {
-        TripModel model(1);
+        TripModel model(1, RunId{1});
         deliver(model, initial, accepted);
         checkSnapshot(model.snapshot(), initial, 1);
         deliver(model, wire, reason);
@@ -159,7 +160,7 @@ void checkProtocol(Loopback &udp)
     open[3] = 1;
     updateCrc(open);
     for (const auto &packet : {stopped, moving, open}) {
-        TripModel model(1);
+        TripModel model(1, RunId{1});
         udp.deliver(model, initial, accepted);
         udp.deliver(model, packet, accepted);
         checkSnapshot(model.snapshot(), packet, 2);
@@ -173,12 +174,119 @@ void checkProtocol(Loopback &udp)
             auto next = first;
             qToBigEndian<quint32>(start + delta, next.data() + 4);
             updateCrc(next);
-            TripModel model(0x0102);
+            TripModel model(0x0102, RunId{1});
             udp.deliver(model, first, accepted);
             const auto result = delta == 0 ? duplicate : delta < 0x80000000u ? accepted : old_or_ambiguous;
             udp.deliver(model, next, result);
             if (result == accepted) checkSnapshot(model.snapshot(), next, 2);
             else checkSnapshot(model.snapshot(), first, 1, result);
+        }
+    }
+}
+
+// Control the instant of each extraction, without substituting packet data.
+struct TimedSocket final : InputSource {
+    UdpSource udp{0};
+    QUdpSocket sender;
+    InputTime now{udp.openedAt()};
+    std::deque<InputTime> times;
+
+    TimedSocket()
+    {
+        CHECK(udp.isOpen());
+        CHECK(sender.bind(QHostAddress::LocalHost, 0, QUdpSocket::DontShareAddress));
+    }
+
+    void send(const QByteArray &packet, std::chrono::milliseconds at)
+    {
+        CHECK(sender.writeDatagram(packet, QHostAddress::LocalHost, udp.port()) == packet.size());
+        times.push_back(openedAt() + at);
+    }
+
+    InputTime openedAt() const override { return udp.openedAt(); }
+    QueueState poll() const override
+    {
+        QDeadlineTimer deadline(2000);
+        while (!times.empty() && udp.poll() == QueueState::empty) {
+            CHECK(!deadline.hasExpired());
+            QThread::yieldCurrentThread();
+        }
+        return udp.poll();
+    }
+    ReadStatus take() override
+    {
+        CHECK(!times.empty() && times.front() >= now);
+        const auto result = udp.take();
+        now = times.front();
+        times.pop_front();
+        return result;
+    }
+    Sample decode() const override { return udp.decode(); }
+};
+
+void checkTimedBatches()
+{
+    using namespace std::chrono_literals;
+    using enum EventType;
+    for (auto at : {1499ms, 1500ms, 1501ms}) {
+        TimedSocket source;
+        TripModel model(1, RunId{1});
+        Dispatcher dispatcher(source, model, [&] { return source.now; });
+        source.send(initial, 0ms);
+        CHECK(dispatcher.service(Trigger::ready) == Next::idle);
+        source.now = source.openedAt() + 1490ms;
+        CHECK(dispatcher.service(Trigger::tick) == Next::idle);
+        source.send(stopped.left(22) + moving.right(2), 1499ms);
+        source.send(stopped, at);
+        CHECK(dispatcher.service(Trigger::ready) == Next::idle);
+        CHECK(source.times.empty() && source.udp.poll() == QueueState::empty);
+        CHECK(dispatcher.stats().last_accepted == source.openedAt() + at);
+        source.now = source.openedAt() + 1515ms;
+        CHECK(dispatcher.service(Trigger::tick) == Next::idle);
+        checkSnapshot(model.snapshot(), stopped, 2, crc);
+        CHECK(model.snapshot().age == 1515ms - at);
+        const auto &log = model.journal();
+        CHECK(log.size() == (at < 1500ms ? 1u : 3u) && log.back().type == connected);
+        if (at >= 1500ms) {
+            CHECK(log[1].type == lost && log[1].frame_number == 41);
+            CHECK(std::get<LossFacts>(log[1].facts).age == at);
+            CHECK(log[0].type == restored && log[0].frame_number == 42);
+        }
+    }
+    auto packet = [](quint32 number, quint16 speed, bool doors) {
+        auto data = stopped;
+        data[3] = doors ? 1 : 0;
+        qToBigEndian(number, data.data() + 4);
+        qToBigEndian(speed, data.data() + 8);
+        updateCrc(data);
+        return data;
+    };
+    for (quint16 speed : {590, 600}) {
+        TimedSocket source;
+        TripModel model(1, RunId{1});
+        Dispatcher dispatcher(source, model, [&] { return source.now; });
+        source.send(packet(40, 590, false), 0ms);
+        CHECK(dispatcher.service(Trigger::ready) == Next::idle);
+        source.send(packet(41, 610, true), 250ms);
+        const auto last = packet(42, speed, false);
+        source.send(last, 250ms);
+        CHECK(dispatcher.service(Trigger::ready) == Next::idle);
+        CHECK(source.times.empty() && source.udp.poll() == QueueState::empty);
+        checkSnapshot(model.snapshot(), last, 3);
+        CHECK(model.snapshot().speed_alarm == (speed == 590 ? Alarm::inactive : Alarm::active));
+        CHECK(model.snapshot().doors_alarm == Alarm::inactive);
+        const auto &log = model.journal();
+        CHECK(log.size() == (speed == 590 ? 5u : 4u));
+        auto event = log.rbegin();
+        CHECK(event++->type == connected);
+        for (auto type : {doors_on, speed_on, doors_off, speed_off}) {
+            if (type == speed_off && speed == 600) break;
+            const bool first = type == doors_on || type == speed_on;
+            CHECK(event->type == type && event->frame_number == (first ? 41u : 42u));
+            const auto &facts = std::get<FrameFacts>(event->facts);
+            CHECK(facts.speed_tenths_kmh == (first ? 610 : speed));
+            CHECK(facts.speed_limit_kmh == 60 && facts.doors_open == first);
+            ++event;
         }
     }
 }
@@ -210,7 +318,7 @@ void checkOpeningTime()
         };
         send();
         auto now = start + gap;
-        TripModel model(1);
+        TripModel model(1, RunId{1});
         Dispatcher dispatcher(source, model, [&] { return now; });
         CHECK(dispatcher.service(Trigger::ready) == Next::idle);
         CHECK(source.poll() == QueueState::empty);
@@ -231,7 +339,7 @@ void checkBinding()
     Loopback udp(0);
     const auto port = udp.source.port();
     CHECK(udp.source.isOpen() && port != 0);
-    TripModel model(1);
+    TripModel model(1, RunId{1});
     udp.deliver(model, initial, accepted);
     UdpSource competitor(port);
     CHECK(!competitor.isOpen() && !competitor.errorString().isEmpty());
@@ -259,7 +367,7 @@ void checkBinding()
     probe.close();
     Loopback reopened(port);
     CHECK(reopened.source.isOpen() && reopened.source.port() == port);
-    TripModel fresh(1);
+    TripModel fresh(1, RunId{1});
     reopened.deliver(fresh, moving, accepted);
     checkSnapshot(fresh.snapshot(), moving, 1);
 }
@@ -270,6 +378,7 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     try {
+        checkTimedBatches();
         checkOpeningTime();
         checkBinding();
     } catch (const std::exception &error) {

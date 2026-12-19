@@ -8,7 +8,8 @@ import xml.etree.ElementTree as ET
 
 
 def verify(suite, *, core_only, full):
-    required = {"decoder.frame_crc", "model.startup", "input.dispatcher", "simulator.protocol"}
+    required = {"decoder.frame_crc", "model.startup", "model.events",
+                "input.dispatcher", "simulator.protocol"}
     if full and not core_only:
         required.add("simulator.acceptance")
     if not core_only:

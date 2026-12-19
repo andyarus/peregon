@@ -35,6 +35,10 @@ if(BUILD_TESTING)
     target_link_libraries(model_test PRIVATE peregon_model)
     add_test(NAME model.startup COMMAND model_test)
 
+    add_executable(trip_events_test tests/trip_events_test.cpp)
+    target_link_libraries(trip_events_test PRIVATE peregon_model)
+    add_test(NAME model.events COMMAND trip_events_test)
+
     add_executable(dispatcher_test tests/dispatcher_test.cpp)
     target_link_libraries(dispatcher_test PRIVATE peregon_input)
     add_test(NAME input.dispatcher COMMAND dispatcher_test)

@@ -10,7 +10,6 @@
 
 namespace peregon {
 
-using InputTime = std::chrono::steady_clock::time_point;
 using Sample = std::variant<TelemetryInput, InputFailure>;
 enum class QueueState { available, empty, error };
 enum class ReadStatus { taken, error, error_after_take };
@@ -51,6 +50,7 @@ public:
 
 private:
     enum class Drain { none, pause, error };
+    Next processBatch();
     void observe(InputTime time);
     void discard();
     Next fail(bool removed);

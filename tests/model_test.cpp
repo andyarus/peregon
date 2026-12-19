@@ -32,7 +32,7 @@ int main()
         return 1;
     }
 
-    peregon::TripModel model(1);
+    peregon::TripModel model(1, peregon::RunId{1});
     const std::array<std::pair<std::uint32_t, peregon::IngestResult>, 5> sequence{{
         {0xfffffffeu, peregon::IngestResult::accepted},
         {0u, peregon::IngestResult::accepted},
@@ -41,37 +41,37 @@ int main()
         {1u, peregon::IngestResult::accepted},
     }};
     for (const auto &[number, expected] : sequence) {
-        if (model.ingest(frame(number)) != expected) {
+        if (model.ingest(frame(number), peregon::InputTime{}) != expected) {
             std::fprintf(stderr, "Unexpected result for frame %u\n", number);
             return 1;
         }
     }
-    if (model.ingest(frame(2, 2)) != peregon::IngestResult::session) {
+    if (model.ingest(frame(2, 2), peregon::InputTime{}) != peregon::IngestResult::session) {
         std::fputs("Accepted another session\n", stderr);
         return 1;
     }
     auto invalid = frame(2);
     invalid.speed_tenths_kmh = 1601;
-    if (model.ingest(invalid) != peregon::IngestResult::range
+    if (model.ingest(invalid, peregon::InputTime{}) != peregon::IngestResult::range
         || model.snapshot().frame_number != 1) {
         std::fputs("Direct source bypassed range validation\n", stderr);
         return 1;
     }
     invalid = frame(2, 0);
     invalid.speed_limit_kmh = 0;
-    if (model.ingest(invalid) != peregon::IngestResult::range) {
+    if (model.ingest(invalid, peregon::InputTime{}) != peregon::IngestResult::range) {
         std::fputs("Range did not take priority over session\n", stderr);
         return 1;
     }
     invalid = frame(2);
     invalid.speed_tenths_kmh = 65536;
-    if (model.ingest(invalid) != peregon::IngestResult::range) {
+    if (model.ingest(invalid, peregon::InputTime{}) != peregon::IngestResult::range) {
         std::fputs("Wide direct-source value was narrowed before validation\n", stderr);
         return 1;
     }
     invalid = frame(2);
     invalid.pressure_kpa = std::nullopt;
-    if (model.ingest(invalid) != peregon::IngestResult::length) {
+    if (model.ingest(invalid, peregon::InputTime{}) != peregon::IngestResult::length) {
         std::fputs("Missing direct-source field was not rejected as length\n", stderr);
         return 1;
     }
@@ -79,7 +79,7 @@ int main()
     for (const auto failure : {peregon::InputFailure::length, peregon::InputFailure::signature,
              peregon::InputFailure::version, peregon::InputFailure::flags,
              peregon::InputFailure::crc, peregon::InputFailure::range}) {
-        if (model.reject(failure) == peregon::IngestResult::accepted) {
+        if (model.reject(failure, peregon::InputTime{}) == peregon::IngestResult::accepted) {
             std::fputs("Input failure was accepted\n", stderr);
             return 1;
         }
@@ -100,8 +100,8 @@ int main()
         return 1;
     }
 
-    peregon::TripModel arbitrary_start(7);
-    if (arbitrary_start.ingest(frame(123456789u, 7)) != peregon::IngestResult::accepted) {
+    peregon::TripModel arbitrary_start(7, peregon::RunId{1});
+    if (arbitrary_start.ingest(frame(123456789u, 7), peregon::InputTime{}) != peregon::IngestResult::accepted) {
         std::fputs("First arbitrary frame was rejected\n", stderr);
         return 1;
     }
@@ -109,15 +109,15 @@ int main()
              std::pair{0x7ffffffdu, peregon::IngestResult::accepted},
              std::pair{0x7ffffffeu, peregon::IngestResult::old_or_ambiguous},
              std::pair{0x7fffffffu, peregon::IngestResult::old_or_ambiguous}}) {
-        peregon::TripModel boundary(1);
-        if (boundary.ingest(frame(0xfffffffeu)) != peregon::IngestResult::accepted
-            || boundary.ingest(frame(candidate)) != expected) {
+        peregon::TripModel boundary(1, peregon::RunId{1});
+        if (boundary.ingest(frame(0xfffffffeu), peregon::InputTime{}) != peregon::IngestResult::accepted
+            || boundary.ingest(frame(candidate), peregon::InputTime{}) != expected) {
             std::fprintf(stderr, "Wrong modular-order result for 0x%08x\n", candidate);
             return 1;
         }
     }
     try {
-        const peregon::TripModel invalid_session(0);
+        const peregon::TripModel invalid_session(0, peregon::RunId{1});
         (void)invalid_session;
         std::fputs("Accepted session zero at startup\n", stderr);
         return 1;

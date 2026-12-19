@@ -2,8 +2,10 @@
 #include "udp_source.hpp"
 
 #include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QEvent>
 #include <QEventLoop>
+#include <QThread>
 #include <QTimer>
 
 #include <chrono>
@@ -26,11 +28,23 @@ void turn(InputLoop &loop)
     QCoreApplication::sendPostedEvents(&loop, QEvent::MetaCall);
 }
 
+void sendSingle(QUdpSocket &sender, const UdpSource &source)
+{
+    CHECK(sender.writeDatagram(stopped, QHostAddress::LocalHost, source.port()) == 24);
+    // Wait for UDP delivery without running the timer or posted callbacks.
+    QDeadlineTimer deadline(2000);
+    while (source.poll() == QueueState::empty) {
+        CHECK(!deadline.hasExpired());
+        QThread::yieldCurrentThread();
+    }
+    CHECK(source.poll() == QueueState::available);
+}
+
 void bursts()
 {
     UdpSource source(0);
     CHECK(source.isOpen());
-    TripModel model(1);
+    TripModel model(1, RunId{1});
     auto now = source.openedAt();
     InputLoop loop(source, model, [&] { return now; });
     QUdpSocket sender;
@@ -46,7 +60,8 @@ void bursts()
         CHECK(model.snapshot().rejected.duplicate == static_cast<unsigned>(total - 1));
     }
     CHECK(source.poll() == QueueState::empty);
-    CHECK(sender.writeDatagram(stopped, QHostAddress::LocalHost, source.port()) == 24);
+    CHECK(model.journal().size() == 1 && model.journal().front().type == EventType::connected);
+    sendSingle(sender, source);
     loop.notify();
     loop.stop();
     turn(loop);
@@ -106,7 +121,7 @@ void quiet_source()
 {
     TestSource source;
     CHECK(source.udp.isOpen());
-    TripModel model(1);
+    TripModel model(1, RunId{1});
     const auto start = source.openedAt();
     auto now = start;
     InputLoop loop(source, model, [&] { return now; });
@@ -121,7 +136,8 @@ void quiet_source()
     now = start + 2100ms;
     QUdpSocket sender;
     CHECK(sender.bind(QHostAddress::LocalHost, 0, QUdpSocket::DontShareAddress));
-    CHECK(sender.writeDatagram(stopped, QHostAddress::LocalHost, source.udp.port()) == 24);
+    CHECK(model.snapshot().connection == Connection::waiting && model.journal().empty());
+    sendSingle(sender, source.udp);
     loop.notify();
     turn(loop);
     CHECK(model.snapshot().frame_number == 42 && loop.stats().last_accepted == now);
@@ -135,7 +151,7 @@ void recovery(int faults, bool controlled = false)
     TestSource source;
     source.faults = faults;
     CHECK(source.udp.isOpen());
-    TripModel model(1);
+    TripModel model(1, RunId{1});
     auto now = source.openedAt() + 1500ms;
     InputLoop loop(source, model, [&] { return now; });
     auto *timer = loop.findChild<QTimer *>();
@@ -187,12 +203,14 @@ void recovery(int faults, bool controlled = false)
     CHECK(source.taken == 33 && source.attempts == 33 + faults && source.decodes == 0);
     CHECK(ticks >= faults && !model.snapshot().rejected.length);
     CHECK(!model.snapshot().frame_number && source.udp.poll() == QueueState::empty);
-
-    CHECK(sender.writeDatagram(stopped, QHostAddress::LocalHost, source.udp.port()) == 24);
+    CHECK(model.snapshot().connection == Connection::waiting && model.journal().empty());
+    sendSingle(sender, source.udp);
     loop.notify();
     turn(loop);
     CHECK(model.snapshot().frame_number == 42 && model.snapshot().accepted_frames == 1);
     CHECK(source.decodes == 1 && loop.stats().last_accepted == now);
+    CHECK(model.snapshot().connection == Connection::live && model.snapshot().age == 0ms);
+    CHECK(model.journal().size() == 1 && model.journal().front().type == EventType::connected);
 }
 
 void readiness()

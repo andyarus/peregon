@@ -436,7 +436,11 @@ Transitions checkOutageImages(const Trace &trace)
                 screen.lost = at;
             continue;
         }
-        require(n >= latest && n <= int(outageFrames), "Mixed, unknown or reversed outage image");
+        if (n < latest || n > int(outageFrames)) {
+            std::fprintf(stderr, "outage image=%d previous=%d elapsed_us=%lld\n",
+                         n, latest, micros(at, trace.shown.front().first));
+            throw std::runtime_error("Mixed, unknown or reversed outage image");
+        }
         if (!n)
             continue;
         require(trace.accepted[n] != Time{} && trace.accepted[n] <= at

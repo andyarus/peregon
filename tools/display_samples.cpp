@@ -3,12 +3,13 @@
 #include "event_card.hpp"
 
 #include <QCoreApplication>
-#include <QCryptographicHash>
 #include <QFont>
 #include <QRawFont>
 #include <QQuickItem>
 #include <QQuickView>
 
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -39,22 +40,37 @@ pg_frame expectedFrame(unsigned number, Mode mode)
 
 namespace {
 
+// Compare visible strokes on the dark bench theme, never the unused byte
+// of a backing-store pixel. No dithering, so the age cutout cannot affect
+// neighboring glyphs. Drop row padding even for non-byte-aligned labels.
+QByteArray strokes(const QImage &image)
+{
+    const auto mono = image.convertToFormat(QImage::Format_RGB32)
+        .convertToFormat(QImage::Format_Mono, Qt::ThresholdDither);
+    const int bytes = mono.width() / 8, tail = mono.width() % 8;
+    QByteArray result;
+    result.reserve((bytes + (tail != 0)) * mono.height());
+    for (int y = 0; y < mono.height(); ++y) {
+        const auto *line = mono.constScanLine(y);
+        result.append(reinterpret_cast<const char *>(line), bytes);
+        if (tail)
+            result.append(char(line[bytes] & (0xff << (8 - tail))));
+    }
+    return result;
+}
+
 QByteArray signature(const QImage &image, QSize size)
 {
-    // Match the two fixed T-16 geometries at scale 1. The cutout spans
-    // the age row on the left, ending in the gap before the first metric.
-    if (image.size() != size || image.depth() != 32 || image.devicePixelRatio() != 1)
+    if (image.size() != size || image.devicePixelRatio() != 1)
         return {};
     const bool compact = size == QSize(1024, 768);
-    const int margin = compact ? 31 : 38;
     const int bottom = compact ? 397 : 378;
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    for (int y = 90; y < bottom + 56; ++y) {
-        const int x = (y >= bottom - 44 && y < bottom) ? (compact ? 318 : 396) : margin;
-        const auto *line = reinterpret_cast<const char *>(image.constScanLine(y));
-        hash.addData(QByteArrayView(line + 4 * x, (size.width() - margin - x) * 4));
+    auto area = image.copy(0, 90, size.width(), bottom + 56 - 90).convertToFormat(QImage::Format_RGB32);
+    for (int y = bottom - 44; y < bottom; ++y) {
+        auto *line = reinterpret_cast<QRgb *>(area.scanLine(y - 90));
+        std::fill_n(line, compact ? 318 : 396, qRgb(0, 0, 0));
     }
-    return hash.result();
+    return strokes(area);
 }
 
 void verifyLabel(QQuickView &view, const char *name, const QString &expected)
@@ -86,8 +102,7 @@ void checkPixels(QQuickView &view, const QImage &image, Regions &regions, const 
     const auto value = item->property("text").toString();
     if (ink < 10)
         throw std::runtime_error("Unreadable calibration label");
-    const auto key = QCryptographicHash::hash(QByteArrayView(
-        reinterpret_cast<const char *>(area.constBits()), area.sizeInBytes()), QCryptographicHash::Sha256);
+    const auto key = strokes(area);
     auto &table = regions[name];
     if (table.contains(key) && table.value(key) != value)
         throw std::runtime_error(QStringLiteral("%1 has identical pixels for %2 and %3")
@@ -176,6 +191,7 @@ DisplaySamples::DisplaySamples(Mode mode, QSize size, unsigned last) : size_(siz
         if (mode == Mode::outage && n == 4) {
             model.advance(at + std::chrono::milliseconds(1500));
             update_panel(reference, model.snapshot(), {}, source, {});
+            QCoreApplication::processEvents();
             const auto lost = reference.grabWindow();
             checkLoss(reference);
             for (const auto name : {"status", "speed", "limit", "pressure", "voltage", "distance",
@@ -215,7 +231,37 @@ bool DisplaySamples::cardMatches(const QImage &pixels) const
 
 int DisplaySamples::recognize(const QImage &pixels) const
 {
-    return index_.value(signature(pixels, size_), -1);
+    const auto key = signature(pixels, size_);
+    const int number = index_.value(key, -1);
+    if (number == -1 && !reported_) {
+        reported_ = true;
+        int closest = -1, first = -1, last = -1;
+        qsizetype best = key.size() + 1;
+        for (auto it = index_.cbegin(); it != index_.cend(); ++it) {
+            if (it.key().size() != key.size())
+                continue;
+            qsizetype differences = 0;
+            int start = -1, end = -1;
+            for (qsizetype i = 0; i < key.size(); ++i) {
+                if (it.key()[i] == key[i])
+                    continue;
+                ++differences;
+                end = int(i * 8 / size_.width()) + 90;
+                if (start < 0)
+                    start = end;
+            }
+            if (differences < best) {
+                best = differences;
+                closest = it.value();
+                first = start;
+                last = end;
+            }
+        }
+        std::fprintf(stderr, "Unknown image %dx%d format=%d DPR=%g nearest=%d rows=%d..%d bytes=%lld\n",
+                     pixels.width(), pixels.height(), int(pixels.format()), double(pixels.devicePixelRatio()),
+                     closest, first, last, static_cast<long long>(best));
+    }
+    return number;
 }
 
 } // namespace measure

@@ -83,9 +83,15 @@ void queue(const QString &file)
     worker.finishWrites();
     CHECK(!worker.enqueue(entry(261)) && !worker.isFinished());
     resume.release();
+    // One write in flight and 256 queued, each with its own synchronous commit.
+    // Bound inactivity between replies. CTest bounds the entire capacity test.
+    while (results.size() < 258) {
+        const auto previous = results.size();
+        until([&] { return results.size() > previous; });
+    }
     CHECK(worker.wait(10000));
-    until([&] { return results.size() == 258; });
-    CHECK(reads.size() == 1 && results.back() == 259);
+    QCoreApplication::processEvents();
+    CHECK(results.size() == 258 && reads.size() == 1 && results.back() == 259);
     for (unsigned n = 1; n <= 257; ++n)
         CHECK(results[n - 1] == n);
     HistoryStore store;

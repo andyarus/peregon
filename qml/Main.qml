@@ -832,7 +832,7 @@ Rectangle {
                     }
                     Label {
                         objectName: "cardOrigin"
-                        width: parent.width
+                        width: parent.width - 34
                         wrapMode: Text.Wrap
                         text: !window.selection ? "" : window.historyOpen
                               ? "История · На момент события · Копия при чтении"

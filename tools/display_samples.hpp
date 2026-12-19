@@ -19,6 +19,7 @@ public:
     [[nodiscard]] bool cardMatches(const QImage &pixels) const;
 
 private:
+    mutable bool reported_{};
     QSize size_;
     QRect heading_;
     QImage card_;

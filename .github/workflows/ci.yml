@@ -4,6 +4,8 @@ name: CI
 # Fast проверяет четыре корневых документа. В ссылках и изображениях Markdown
 # проверяется наличие файла в Git. Кодовые примеры, заголовки ссылок, внешние
 # URI, параметры и фрагменты не входят в сравнение. Проверяйте якоря вручную.
+# Ссылки на каталоги не поддерживаются. Для изображения проверяются его файл
+# и ссылка вокруг него. Вложенная разметка в описании остаётся обычным текстом.
 # Имя сравнивается буквально и после одного декодирования процентов. Пробел
 # обозначайте %20, а буквальное сочетание %20 записывайте как %2520.
 # Для проверки измените ссылку на отсутствующий файл. Fast должен прерваться
@@ -84,14 +86,20 @@ jobs:
           # Keep Unicode and literal spaces distinct from their encoded aliases.
           parser.normalizeLink = lambda url: url
 
+          def destinations(node):
+              if node.type == 'image':
+                  yield node.attrs['src']
+                  return  # Children render as alt text, without links or images.
+              if node.type == 'link':
+                  yield node.attrs['href']
+              for child in node.children:
+                  yield from destinations(child)
+
           def missing_links(text, files):
               # The four checked documents are at the root. Decode only the path,
               # once, after recognising external URLs, query strings and fragments.
               missing = set()
-              for node in SyntaxTreeNode(parser.parse(text)).walk():
-                  if node.type not in ('link', 'image'):
-                      continue
-                  target = node.attrs['href' if node.type == 'link' else 'src']
+              for target in destinations(SyntaxTreeNode(parser.parse(text))):
                   if target.startswith('//') or re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:', target):
                       continue
                   path = re.split(r'[?#]', target, maxsplit=1)[0]
@@ -125,6 +133,13 @@ jobs:
               ('[x](README.md/)', {'README.md'}, {'README.md/'}),
               ('[x](README.md/.)', {'README.md'}, {'README.md/.'}),
               ('[x](README.md/x/..)', {'README.md'}, {'README.md/x/..'}),
+              ('![[label](missing.md)](diagram.svg)', {'diagram.svg'}, set()),
+              ('![**[a](missing.md)**](gone.svg)', set(), {'gone.svg'}),
+              ('![a ![b](inner.png)](outer.svg)', {'outer.svg'}, set()),
+              ('[![x](ok.svg)](gone.md)', {'ok.svg'}, {'gone.md'}),
+              ('[![x](gone.svg)](ok.md)', {'ok.md'}, {'gone.svg'}),
+              ('![x](missing.svg "title") [x](ok.md?raw=1)', {'ok.md'}, {'missing.svg'}),
+              ('[x](//example.org/path) [y](gone.md?ref=https://a)', set(), {'gone.md?ref=https://a'}),
               ('[mail](mailto:team@example.org) [phone](tel:123)', set(), set()),
               ('`[example](missing.md)`', set(), set()),
               ('[a](lost%20file.md "Title")', set(), {'lost%20file.md'}),
@@ -144,7 +159,8 @@ jobs:
                   raise SystemExit(f'Missing or empty document: {name}')
               broken = missing_links(text, tracked)
               if broken:
-                  raise SystemExit(f'Broken relative link in {name}: {sorted(broken)!r}')
+                  raise SystemExit(f'Broken relative link in {name}: {sorted(broken)!r} '
+                                   '(expected a tracked file, directories unsupported)')
 
           cmake = 'CMakeLists.txt'
           project = cmake in tracked

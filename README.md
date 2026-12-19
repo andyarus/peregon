@@ -4,8 +4,87 @@
 Главная задача интерфейса — дать оператору возможность сразу отличить
 остановку поезда от пропадания данных.
 
-**Статус — проектирование.** Опубликованы требования и архитектура
-редакции 0.5. Реализация, сборки и испытания запланированы.
+**Статус — первая сборка.** Можно открыть стартовый экран «Движение».
+В сеансе 1 видны «Ожидание данных» и прочерки. В этой версии нет приёма
+UDP, симулятора, переключения экранов и реагирования на показания.
+Описание сценариев ниже относится к запланированному стенду.
+
+## Как собрать
+
+Используйте чистый каталог сборки и команды из корня репозитория.
+Нужны CMake и CTest от 3.22, компиляторы C11 и C++20. Для окна установите
+настольный комплект **Qt 6.8.3** для своей платформы с Core, Gui, Qml,
+Quick, Network, Sql, Test, модулями QML и платформенными плагинами.
+Для проверки отчётов в CI нужен Python 3.10 или новее.
+
+### Ubuntu 24.04 x64
+
+Подойдут GCC 13, Make и комплект Qt для GCC x64. Для окна нужен
+графический сеанс. В примере Qt установлен в домашний каталог.
+
+```bash
+sudo apt install build-essential cmake libgl1-mesa-dev libxkbcommon-dev \
+    libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-keysyms1 \
+    libxcb-image0 libxcb-render-util0
+export Qt6_ROOT="$HOME/Qt/6.8.3/gcc_64"
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure --no-tests=error
+./build/peregon
+```
+
+### Windows 11 x64
+
+Установите Visual Studio 2022 с набором «Разработка классических приложений
+на C++», MSVC v143, Windows SDK и Qt для MSVC 2022 x64. В PowerShell
+укажите свой каталог Qt. Оставьте его bin в PATH на время тестов и запуска.
+
+```powershell
+$env:Qt6_ROOT = 'C:\Qt\6.8.3\msvc2022_64'
+$env:Path = "$env:Qt6_ROOT\bin;$env:Path"
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
+cmake --build build --config Release --parallel 2
+ctest --test-dir build -C Release --output-on-failure --no-tests=error
+.\build\Release\peregon.exe
+```
+
+### Ядро без Qt
+
+Для NFR-06 начните с нового каталога. Первая цель собирает только
+модель и её минимального потребителя. Проверьте в подробном выводе
+отсутствие Qt, декодера, сетевых и CAN-библиотек. Затем соберите
+и проверьте обе библиотеки. Команды подходят для Bash и PowerShell
+с настроенным компилятором x64.
+
+```sh
+cmake -S . -B build-core -DPEREGON_WITH_QT=OFF -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build-core --config Release --target model_test --verbose
+cmake --build build-core --config Release --parallel 2
+ctest --test-dir build-core -C Release --output-on-failure --no-tests=error
+```
+
+### Что проверяют тесты
+
+| CTest | Сценарий | Требование |
+|---|---|---|
+| `decoder.frame_crc` | Из C++ вызван модуль C11. Два эталона № 42, по 192 однобитных искажения, неверные длины и пустой указатель. Проверяются только размер и CRC. | Часть T-04 |
+| `model.startup` | Модель выдаёт начальный снимок сеанса 1 без номера, возраста и скорости. | Сборочная часть T-22 |
+| `panel.startup` | Загрузка встроенного QML и получение изображения без дисплея. Сеанс 1, ожидание и прочерк скорости. Только с Qt. | Сборочная часть T-14 |
+
+В [CI](.github/workflows/ci.yml) Fast запускает быстрые тесты на Linux.
+Full проверяет также изолированную сборку ядра и выполняет все тесты
+в Linux с ASan и UBSan и в Windows Server 2025 в Release.
+[Проверка отчёта CTest](tools/run_tests.py) отклоняет пропуски и отсутствие
+обязательных тестов. Чтобы повторить тестовую часть Fast после сборки
+Debug с Qt на Linux, выполните обе команды из корня репозитория.
+
+```bash
+python3 -m unittest discover -s tests -p 'test_ctest.py'
+python3 tools/run_tests.py build --config Debug --fast
+```
+
+Приёмка на Windows 11, испытания с передачей кадров по T-14
+и подмена источника по T-22 остаются отдельными проверками.
 
 ## Что будет видно на стенде
 

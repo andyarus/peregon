@@ -181,11 +181,12 @@ jobs:
           cmake = 'CMakeLists.txt'
           project = cmake in tracked
           previous = paths('ls-tree', '-z', '--name-only', base, '--', cmake)
-          native = {'.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.qml'}
+          native = {'.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx',
+                    '.c++', '.cppm', '.ixx', '.qml'}
           if project:
               if Path(cmake).is_symlink() or not Path(cmake).is_file():
                   raise SystemExit('Expected a regular CMakeLists.txt')
-          elif previous or any(Path(p).suffix.lower() in native for p in tracked):
+          elif previous or any(Path(p).suffix.lower() in native for p in link_files):
               raise SystemExit('Missing root CMakeLists.txt')
 
           def requires_full(path):
@@ -235,7 +236,8 @@ jobs:
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
           cmake --build build --parallel 2
-          ctest --test-dir build -LE '^(slow|integration)$' --output-on-failure --no-tests=error
+          python3 -m unittest discover -s tests -p 'test_ctest.py'
+          python3 tools/run_tests.py build --config Debug --fast
 
   full:
     name: Full / ${{ matrix.os }}
@@ -264,11 +266,21 @@ jobs:
           cat > "$probe/CMakeLists.txt" <<'CMAKE'
           cmake_minimum_required(VERSION 3.22)
           project(ToolchainCheck LANGUAGES C CXX)
-          find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick Network Sql Test)
+          find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Core Gui Qml Quick Network Sql Test)
           message(STATUS "Qt ${Qt6_VERSION}")
           CMAKE
           cmake -S "$probe" -B "$probe/out"
           echo "Revision: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build and test the core without Qt
+        if: needs.fast.outputs.project == 'true'
+        shell: bash
+        run: |
+          cmake -S . -B build-core -DPEREGON_WITH_QT=OFF -DBUILD_TESTING=ON \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_DISABLE_FIND_PACKAGE_Qt6=ON
+          cmake --build build-core --config Release --target model_test --verbose
+          cmake --build build-core --config Release --parallel 2
+          python tools/run_tests.py build-core --config Release --core-only
 
       - name: Build project and run all registered tests
         if: needs.fast.outputs.project == 'true'
@@ -286,7 +298,7 @@ jobs:
           fi
           cmake -S . -B build -DCMAKE_BUILD_TYPE="$config" -DBUILD_TESTING=ON
           cmake --build build --config "$config" --parallel 2
-          ctest --test-dir build -C "$config" --output-on-failure --no-tests=error
+          python tools/run_tests.py build --config "$config"
 
       - name: Report toolchain-only run
         if: needs.fast.outputs.project == 'false'

@@ -1,0 +1,52 @@
+cmake_minimum_required(VERSION 3.22)
+project(Peregon LANGUAGES C CXX)
+
+include(CTest)
+option(PEREGON_WITH_QT "Build the Qt Quick panel" ON)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
+
+add_library(peregon_decoder STATIC core/decoder/frame.c)
+target_include_directories(peregon_decoder PUBLIC core/decoder)
+
+add_library(peregon_model STATIC core/model/trip.cpp)
+target_include_directories(peregon_model PUBLIC core/model)
+
+if(BUILD_TESTING)
+    add_executable(decoder_test tests/decoder_test.cpp)
+    target_link_libraries(decoder_test PRIVATE peregon_decoder)
+    add_test(NAME decoder.frame_crc COMMAND decoder_test)
+
+    add_executable(model_test tests/model_test.cpp)
+    target_link_libraries(model_test PRIVATE peregon_model)
+    add_test(NAME model.startup COMMAND model_test)
+endif()
+
+if(PEREGON_WITH_QT)
+    find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Core Gui Qml Quick Network Sql)
+
+    add_library(peregon_panel OBJECT app/panel.cpp)
+    target_include_directories(peregon_panel PUBLIC app)
+    target_link_libraries(peregon_panel PUBLIC Qt6::Quick PRIVATE peregon_model)
+    qt_add_resources(peregon_panel panel PREFIX "/" FILES qml/Main.qml)
+
+    add_executable(peregon app/main.cpp)
+    target_link_libraries(peregon PRIVATE peregon_panel)
+
+    if(BUILD_TESTING)
+        find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Test)
+        add_executable(panel_test tests/panel_test.cpp)
+        target_link_libraries(panel_test PRIVATE peregon_panel Qt6::Test)
+        add_test(NAME panel.startup COMMAND panel_test)
+        set_tests_properties(panel.startup PROPERTIES TIMEOUT 30
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+    endif()
+endif()

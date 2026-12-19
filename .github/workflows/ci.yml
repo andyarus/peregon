@@ -27,12 +27,25 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  # GitHub applies concurrency before job conditions. Keep metadata edits
+  # out of the PR group so they cannot evict a pending or running check.
+  group: >-
+    ${{ (github.event.action == 'edited' && !github.event.changes.base.ref.from ||
+         github.event.action == 'labeled' && github.event.label.name != 'full-ci')
+        && format('ci-metadata-{0}', github.run_id)
+        || format('ci-{0}-{1}', github.event_name, github.event.pull_request.number || github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   fast:
-    name: Fast
+    # Keep skipped checks distinct from Fast. Regression cases in AGENTS.md.
+    name: >-
+      ${{ (github.event.action == 'edited' && !github.event.changes.base.ref.from ||
+           github.event.action == 'labeled' && github.event.label.name != 'full-ci')
+          && 'Metadata' || 'Fast' }}
+    if: >-
+      (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'full-ci')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:

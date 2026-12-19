@@ -203,6 +203,84 @@ void verifyFull(HistoryStore &store, bool hasA, bool hasB)
     CHECK(readPage(store, 201, before).rows.empty());
 }
 
+// T-11. The expected order comes from the input trace, never from a SELECT
+// or from the model's event callback. Only the wall clock jumps.
+void verifyClockOrder(HistoryStore &store, const std::vector<Event> &recent)
+{
+    std::int64_t id = 9999 + static_cast<std::int64_t>(recent.size());
+    std::optional<std::int64_t> before;
+    for (unsigned pageNumber = 1; pageNumber <= 200; ++pageNumber) {
+        const auto page = readPage(store, pageNumber, before);
+        CHECK(page.rows.size() == 50);
+        for (const auto &row : page.rows) {
+            CHECK(row.id == id);
+            const auto expected = id < 10000 ? sample(static_cast<unsigned>(id))
+                                             : recent.at(static_cast<std::size_t>(id - 10000));
+            const auto &actual = row.event;
+            CHECK(actual.run_id == expected.run_id && actual.sequence == expected.sequence);
+            CHECK(actual.frame_number == expected.frame_number && actual.type == expected.type);
+            CHECK(actual.utc == expected.utc && actual.session == expected.session);
+            const auto &facts = std::get<FrameFacts>(actual.facts);
+            const auto &reference = std::get<FrameFacts>(expected.facts);
+            CHECK(facts.speed_tenths_kmh == reference.speed_tenths_kmh);
+            CHECK(facts.speed_limit_kmh == reference.speed_limit_kmh);
+            CHECK(facts.doors_open == reference.doors_open);
+            if (id >= 10000)
+                CHECK(eventCard(actual) == eventCard(expected));
+            --id;
+        }
+        before = page.rows.back().id;
+    }
+    CHECK(before == static_cast<std::int64_t>(recent.size()));
+    CHECK(readPage(store, 201, before).rows.empty());
+}
+
+void clockChange(const QString &file, UtcTime jump, bool doubleTransition)
+{
+    seed(file, 9999);
+    const RunId current{88};
+    auto utc = UtcTime{48h};
+    std::vector<Event> recent{{current, 1, 2, utc, 40, connected, FrameFacts{420, 60, false}}};
+    {
+        HistoryStore store;
+        CHECK(store.open(file).isEmpty());
+        TripModel model(2, current, [&] { return utc; });
+        model.onEvent([&](const Event &e) { CHECK(store.append(e).isEmpty()); });
+        auto step = [&](unsigned frame, unsigned speed, bool open) {
+            const auto at = InputTime{} + (frame - 40) * 100ms;
+            const TelemetryInput input{frame, 2, speed, 60, -25, 480, 3100, 850, open};
+            CHECK(model.ingest(input, at) == IngestResult::accepted);
+            CHECK(model.lastAccepted() == at && model.snapshot().age == 0ms);
+            model.advance(at + 25ms);
+            CHECK(model.snapshot().age == 25ms && model.snapshot().connection == Connection::live);
+            CHECK(model.snapshot().accepted_frames == frame - 39);
+            CHECK(model.journal().size() == recent.size());
+            for (std::size_t i = 0; i < recent.size(); ++i)
+                CHECK(eventCard(model.journal()[i]) == eventCard(recent[recent.size() - i - 1]));
+            verifyClockOrder(store, recent);
+        };
+        step(40, 420, false);
+        utc = jump;
+        model.advance(InputTime{} + 75ms);
+        CHECK(model.snapshot().age == 75ms && model.snapshot().connection == Connection::live);
+        recent.push_back({current, 2, 2, jump, 41, doors_on, FrameFacts{420, 60, true}});
+        step(41, 420, true);
+        const auto expectedUtc = jump == UtcTime{1h} ? QStringLiteral("1970-01-01T01:00:00.000Z")
+                                                     : QStringLiteral("1970-01-04T00:00:00.000Z");
+        CHECK(eventCard(model.journal().front()).value("utc").toString() == expectedUtc);
+        if (doubleTransition) {
+            recent.push_back({current, 3, 2, jump, 42, doors_off, FrameFacts{610, 60, false}});
+            recent.push_back({current, 4, 2, jump, 42, speed_on, FrameFacts{610, 60, false}});
+            step(42, 610, false);
+        }
+        model.advance(*model.lastAccepted() + 1499ms);
+        CHECK(model.snapshot().connection == Connection::live && model.journal().size() == recent.size());
+    }
+    HistoryStore reopened;
+    CHECK(reopened.open(file).isEmpty());
+    verifyClockOrder(reopened, recent);
+}
+
 void rollback(const QString &file, WriteStep fail)
 {
     seed(file, 10000);
@@ -292,6 +370,9 @@ int main(int argc, char **argv)
     pagination(dir.filePath(QStringLiteral("one.db")), 1);
     pagination(dir.filePath(QStringLiteral("many.db")), 50);
     failures(dir.filePath(QStringLiteral("failures.db")));
+    clockChange(dir.filePath(QStringLiteral("backward.db")), UtcTime{1h}, false);
+    clockChange(dir.filePath(QStringLiteral("same.db")), UtcTime{1h}, true);
+    clockChange(dir.filePath(QStringLiteral("forward.db")), UtcTime{72h}, false);
     rollback(dir.filePath(QStringLiteral("insert.db")), inserted);
     rollback(dir.filePath(QStringLiteral("delete.db")), evicted);
     for (const auto step : {inserted, evicted, committed})

@@ -1,7 +1,9 @@
 #include "udp_source.hpp"
+#include "frame.h"
 
 #include <QCoreApplication>
 #include <QDeadlineTimer>
+#include <QProcess>
 #include <QThread>
 #include <QUdpSocket>
 #include <QtEndian>
@@ -13,9 +15,22 @@
 #include <string>
 #include <variant>
 
+static unsigned decoderCalls;
+static QByteArray decoderInput;
+
+extern "C" pg_decode_result pg_decode_unobserved(const uint8_t *, size_t, pg_frame *);
+extern "C" pg_decode_result pg_decode_frame(const uint8_t *data, size_t size, pg_frame *out)
+{
+    ++decoderCalls;
+    decoderInput = data && size == PG_FRAME_SIZE
+        ? QByteArray(reinterpret_cast<const char *>(data), PG_FRAME_SIZE) : QByteArray{};
+    return pg_decode_unobserved(data, size, out);
+}
+
 namespace {
 
 using namespace peregon;
+using namespace std::chrono_literals;
 using enum IngestResult;
 
 #define CHECK(condition) do { if (!(condition)) throw std::runtime_error( \
@@ -71,8 +86,10 @@ struct Loopback {
     UdpSource source;
     QUdpSocket sender;
 
-    void deliver(TripModel &model, const QByteArray &wire, IngestResult expected)
+    void deliver(TripModel &model, const QByteArray &wire, IngestResult expected,
+                 std::chrono::milliseconds offset = 0ms)
     {
+        const auto calls = decoderCalls;
         CHECK(source.poll() == QueueState::empty);
         CHECK(sender.writeDatagram(wire, QHostAddress::LocalHost, source.port()) == wire.size());
         QDeadlineTimer deadline(2000);
@@ -85,12 +102,16 @@ struct Loopback {
         CHECK(source.lastSize() == wire.size());
         const auto sample = source.decode();
         CHECK(source.poll() == QueueState::empty);
+        CHECK(decoderCalls == calls + (wire.size() == PG_FRAME_SIZE));
+        if (wire.size() == PG_FRAME_SIZE)
+            CHECK(decoderInput == wire);
+        const auto at = source.openedAt() + offset;
         if (auto failure = std::get_if<InputFailure>(&sample)) {
-            CHECK(model.reject(*failure, source.openedAt()) == expected);
+            CHECK(model.reject(*failure, at) == expected);
         } else {
             CHECK(expected == accepted || expected == session || expected == duplicate
                   || expected == old_or_ambiguous);
-            CHECK(model.ingest(std::get<TelemetryInput>(sample), source.openedAt()) == expected);
+            CHECK(model.ingest(std::get<TelemetryInput>(sample), at) == expected);
         }
     }
 
@@ -99,12 +120,17 @@ struct Loopback {
         TripModel model(1, RunId{1});
         deliver(model, initial, accepted);
         checkSnapshot(model.snapshot(), initial, 1);
-        deliver(model, wire, reason);
+        deliver(model, wire, reason, 100ms);
         checkSnapshot(model.snapshot(), initial, 1, reason);
-        deliver(model, fixed, accepted);
+        CHECK(model.lastAccepted() == source.openedAt() && model.snapshot().age == 100ms);
+        CHECK(model.journal().size() == 1);
+        deliver(model, fixed, accepted, 200ms);
         checkSnapshot(model.snapshot(), fixed, 2, reason);
-        deliver(model, fixed, duplicate);
+        CHECK(model.lastAccepted() == source.openedAt() + 200ms && model.snapshot().age == 0ms);
+        deliver(model, fixed, duplicate, 300ms);
         checkSnapshot(model.snapshot(), fixed, 2, reason, true);
+        CHECK(model.lastAccepted() == source.openedAt() + 200ms && model.snapshot().age == 100ms);
+        CHECK(model.journal().size() == 1);
     }
 };
 
@@ -291,6 +317,49 @@ void checkTimedBatches()
     }
 }
 
+// Hold a datagram past its sender's exit. Use a new process for session 2.
+const auto newSessionFrame = QByteArray::fromHex("50470100000000000000003cffe701e00c1c0352000217c9");
+
+void checkRestart()
+{
+    UdpSource source(0);
+    CHECK(source.isOpen());
+    auto now = source.openedAt();
+    TripModel model(2, RunId{2});
+    Dispatcher dispatcher(source, model, [&] { return now; });
+    auto send = [&](const QString &which, const QByteArray &expected) {
+        CHECK(source.poll() == QueueState::empty);
+        QProcess child;
+        child.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+        child.start(QCoreApplication::applicationFilePath(),
+                    {QStringLiteral("--sender"), QString::number(source.port()), which});
+        CHECK(child.waitForFinished(5000));
+        CHECK(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0);
+        QDeadlineTimer deadline(2000);
+        while (source.poll() == QueueState::empty) {
+            CHECK(!deadline.hasExpired());
+            QThread::yieldCurrentThread();
+        }
+        CHECK(source.poll() == QueueState::available);
+        const auto before = decoderCalls;
+        now += 100ms;
+        CHECK(dispatcher.service(Trigger::ready) == Next::idle);
+        CHECK(source.poll() == QueueState::empty);
+        CHECK(decoderCalls == before + 1 && decoderInput == expected);
+    };
+    send(QStringLiteral("previous"), initial);
+    TripSnapshot waiting{.session = 2};
+    waiting.rejected.session = 1;
+    CHECK(model.snapshot() == waiting && model.journal().empty());
+    CHECK(!dispatcher.stats().last_accepted && !model.lastAccepted());
+    send(QStringLiteral("current"), newSessionFrame);
+    checkSnapshot(model.snapshot(), newSessionFrame, 1, session);
+    CHECK(model.snapshot().connection == Connection::live && model.snapshot().age == 0ms);
+    CHECK(dispatcher.stats().last_accepted == now && model.lastAccepted() == now);
+    CHECK(model.journal().size() == 1 && model.journal().front().type == EventType::connected);
+    CHECK(model.journal().front().frame_number == 0 && model.journal().front().session == 2);
+}
+
 void checkOpeningTime()
 {
     using namespace std::chrono_literals;
@@ -378,6 +447,18 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     try {
+        const auto args = app.arguments();
+        if (args.size() == 4 && args[1] == QStringLiteral("--sender")) {
+            const auto port = args[2].toUShort();
+            CHECK(port && (args[3] == QStringLiteral("previous") || args[3] == QStringLiteral("current")));
+            const auto &packet = args[3] == QStringLiteral("previous") ? initial : newSessionFrame;
+            QUdpSocket sender;
+            CHECK(sender.bind(QHostAddress::LocalHost, 0, QUdpSocket::DontShareAddress));
+            CHECK(sender.writeDatagram(packet, QHostAddress::LocalHost, port) == packet.size());
+            return 0;
+        }
+        CHECK(args.size() == 1);
+        checkRestart();
         checkTimedBatches();
         checkOpeningTime();
         checkBinding();

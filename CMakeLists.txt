@@ -121,8 +121,13 @@ if(PEREGON_WITH_QT)
         add_test(NAME history.worker COMMAND history_worker_test)
         set_tests_properties(history.store history.worker PROPERTIES TIMEOUT 60)
 
+        # The adapter calls the normal symbol, supplied by a counting wrapper in this test.
+        add_library(udp_test_decoder OBJECT core/decoder/frame.c)
+        target_include_directories(udp_test_decoder PUBLIC core/decoder)
+        target_compile_definitions(udp_test_decoder PRIVATE
+            pg_decode_frame=pg_decode_unobserved pg_frame_crc_matches=pg_crc_unobserved)
         add_executable(udp_source_test tests/udp_source_test.cpp)
-        target_link_libraries(udp_source_test PRIVATE peregon_udp)
+        target_link_libraries(udp_source_test PRIVATE peregon_udp udp_test_decoder)
         add_test(NAME input.udp COMMAND udp_source_test)
 
         add_executable(input_loop_test tests/input_loop_test.cpp)
@@ -184,7 +189,7 @@ if(PEREGON_WITH_QT)
         add_executable(selection_acceptance_test tests/selection_acceptance_test.cpp)
         target_link_libraries(selection_acceptance_test PRIVATE peregon_panel Qt6::Test)
         add_test(NAME panel.selection COMMAND selection_acceptance_test)
-        set_tests_properties(panel.selection PROPERTIES TIMEOUT 120 LABELS integration
+        set_tests_properties(panel.selection PROPERTIES TIMEOUT 240 LABELS integration
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=1")
 
         add_executable(panel_history_test tests/panel_history_test.cpp)

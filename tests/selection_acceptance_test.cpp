@@ -12,6 +12,7 @@
 #include <QJSValue>
 #include <QNetworkProxy>
 #include <QQuickItem>
+#include <QSemaphore>
 #include <QSGRendererInterface>
 #include <QSqlQuery>
 #include <QTemporaryDir>
@@ -19,7 +20,9 @@
 #include <QTimeZone>
 #include <QUdpSocket>
 #include <QWheelEvent>
+#include <QtEndian>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <iterator>
@@ -177,11 +180,12 @@ struct Panel {
     std::optional<Card> chosen;
     int chosenIndex{-1};
 
-    Panel(const QString &file, bool fail = false, bool restart = false)
+    Panel(const QString &file, bool restart = false, WriteObserver observe = {},
+          QueueObserver queue = {})
         : run(restart ? 2 : 1, RunId{std::uint8_t(restart ? 3 : 1)}, file, 0,
-              [fail](WriteStep step) { return !fail || step != WriteStep::inserted; },
-              [this] { return now; }), window(run.window())
+              std::move(observe), [this] { return now; }), window(run.window())
     {
+        run.observeQueue(std::move(queue));
         run.onWrite([this](const auto &event, bool ok) { (ok ? saved : queued).push_back(event); });
         run.onRead([this](const auto &request) { reads.push_back(request); });
         window.presentedState = [this](const auto &state, const auto &, const auto &source) {
@@ -255,7 +259,7 @@ struct Panel {
         CHECK(root->property("selectedIndex").toInt() == index);
         CHECK(item("outside")->isVisible() == (index < 0));
         if (index < 0)
-            CHECK(text("outside") == "Вне страницы");
+            CHECK(text("outside") == (historical ? "Вне страницы" : "Вне текущего журнала"));
         int selected = 0;
         for (auto *row : item("journal")->childItems()) {
             if (!row->isVisible() || !row->property("itemIndex").isValid())
@@ -364,9 +368,11 @@ void inspectAll(Panel &panel, const std::vector<Event> &events, bool history)
     CHECK(panel.reads.size() == reads && panel.queued.size() == queued);
 }
 
-std::vector<Event> record(const QString &file, bool rollback)
+std::vector<Event> record(const QString &file, bool rollback, bool keepSpeedAlarm = false)
 {
-    Panel panel(file, rollback);
+    Panel panel(file, false, [rollback](WriteStep step) {
+        return !rollback || step != WriteStep::inserted;
+    });
     panel.click("screenButton");
     panel.render();
     panel.read("historySource", {});
@@ -377,12 +383,19 @@ std::vector<Event> record(const QString &file, bool rollback)
 
     QUdpSocket sender;
     sender.setProxy(QNetworkProxy{QNetworkProxy::NoProxy});
+    // At 60.0 the speed alarm remains active. Stop after doors_off in this run.
+    constexpr Frame atLimit{42, {600, 60, false}, "504701000000002a0258003cffe701e00c1c0352000161de"};
+    const auto eventCount = keepSpeedAlarm ? 4u : std::size(expected);
+    auto input = [&](unsigned n) -> const Frame & {
+        return keepSpeedAlarm && n == 42 ? atLimit : frames[n - 40];
+    };
     auto send = [&](unsigned n) {
-        const auto bytes = QByteArray::fromHex(frames[n - 40].wire);
+        const auto bytes = QByteArray::fromHex(input(n).wire);
         CHECK(sender.writeDatagram(bytes, QHostAddress::LocalHost, panel.run.port()) == bytes.size());
     };
     unsigned last = 39;
     std::uint64_t between{};
+    bool sawTransfer = false;
     panel.run.onAccepted([&](unsigned frame, InputTime at) {
         CHECK(frame == ++last && at == panel.now);
         if (frame == 41)
@@ -404,6 +417,15 @@ std::vector<Event> record(const QString &file, bool rollback)
         }
         const auto start = std::chrono::system_clock::now();
         if (n == 42) {
+            panel.window.transferred = [&](InputTime, const QImage &image) {
+                if (last < 41)
+                    return;
+                CHECK(!image.isNull() && last == 42 && panel.text("frame") == "42");
+                CHECK(panel.text("speed") == (keepSpeedAlarm ? "60,0" : "59,0"));
+                CHECK(panel.text("doorsAlarm").startsWith("✓"));
+                CHECK(panel.text("speedAlarm").startsWith(keepSpeedAlarm ? "!" : "✓"));
+                sawTransfer = true;
+            };
             const auto pause = std::chrono::steady_clock::now();
             std::this_thread::sleep_until(pause + 100ms);
             send(41);
@@ -420,7 +442,7 @@ std::vector<Event> record(const QString &file, bool rollback)
         CHECK(panel.trip.frame_number == n && panel.trip.accepted_frames == n - 39);
         if (n == 45)
             CHECK(panel.trip.speed_alarm == Alarm::active);
-        while (reference.size() < std::size(expected) && expected[reference.size()].frame <= n) {
+        while (reference.size() < eventCount && expected[reference.size()].frame <= n) {
             const auto &step = expected[reference.size()];
             // A loss refers to the preceding frame but is raised with the next one.
             if (step.type == lost && step.frame == n)
@@ -429,7 +451,7 @@ std::vector<Event> record(const QString &file, bool rollback)
             CHECK(i < panel.queued.size());
             const auto stamp = panel.queued[i].utc;
             CHECK(start <= stamp && stamp <= end);
-            Event event{{1}, i + 1, 1, stamp, step.frame, step.type, frames[step.frame - 40].facts};
+            Event event{{1}, i + 1, 1, stamp, step.frame, step.type, input(step.frame).facts};
             if (step.type == lost)
                 event.facts = LossFacts{step.age, 1500ms};
             checkEvent(panel.queued[i], event);
@@ -438,13 +460,20 @@ std::vector<Event> record(const QString &file, bool rollback)
         CHECK(panel.queued.size() == reference.size());
         until([&] { return panel.saved.size() + panel.status.storage.unsaved == reference.size(); });
         CHECK(panel.status.storage.unsaved == (rollback ? reference.size() : 0));
-        if (n == 40 || n == 42) {
+        if (n == 40) {
             panel.render();
-            CHECK(panel.text("frame") == QString::number(n) && panel.text("speed") == "59,0");
+            CHECK(panel.text("frame") == "40" && panel.text("speed") == "59,0");
             CHECK(panel.text("doorsAlarm").startsWith("✓") && panel.text("speedAlarm").startsWith("✓"));
         }
+        if (n == 42) {
+            panel.render();
+            CHECK(sawTransfer);
+            panel.window.transferred = {};
+            if (keepSpeedAlarm)
+                break;
+        }
     }
-    CHECK(reference.size() == std::size(expected) && panel.text("speed") == "42,8");
+    CHECK(reference.size() == eventCount && panel.text("speed") == (keepSpeedAlarm ? "60,0" : "42,8"));
     if (!rollback) {
         CHECK(panel.saved.size() == reference.size());
         for (std::size_t i = 0; i < reference.size(); ++i)
@@ -456,19 +485,27 @@ std::vector<Event> record(const QString &file, bool rollback)
     return reference;
 }
 
-void checkDisk(const QString &file, const std::vector<Event> &expectedRows)
+void checkDisk(const QString &file, const std::vector<Event> &expectedRows, std::int64_t oldest = 1)
 {
     HistoryStore store;
     CHECK(store.open(file).isEmpty());
-    const auto page = store.read({1, 1, {}});
-    CHECK(page.error.empty() && page.rows.size() == expectedRows.size());
-    for (std::size_t i = 0; i < expectedRows.size(); ++i) {
-        auto expectedRow = expectedRows[i];
-        expectedRow.utc = std::chrono::floor<milliseconds>(expectedRow.utc);
-        const auto &row = page.rows[expectedRows.size() - i - 1];
-        CHECK(row.id == std::int64_t(i + 1));
-        checkEvent(row.event, expectedRow);
+    std::optional<std::int64_t> before;
+    auto remaining = expectedRows.size();
+    for (;;) {
+        const auto page = store.read({1, 1, before});
+        CHECK(page.error.empty());
+        for (const auto &row : page.rows) {
+            CHECK(remaining > 0);
+            auto expectedRow = expectedRows[--remaining];
+            expectedRow.utc = std::chrono::floor<milliseconds>(expectedRow.utc);
+            CHECK(row.id == oldest + std::int64_t(remaining));
+            checkEvent(row.event, expectedRow);
+            before = row.id;
+        }
+        if (page.rows.size() < history_page_size)
+            break;
     }
+    CHECK(remaining == 0);
 }
 
 void cards(const QString &file, const QString &failed)
@@ -486,7 +523,7 @@ void cards(const QString &file, const QString &failed)
     }
     events.push_back(other);
     {
-        Panel panel(file, false, true);
+        Panel panel(file, true);
         panel.click("screenButton");
         panel.render();
         CHECK(panel.text("latest").endsWith("—"));
@@ -525,6 +562,275 @@ Event seed(int id)
     const bool open = id % 2 == 0;
     return {{1}, std::uint64_t(id), 1, UtcTime{} + milliseconds{id}, unsigned(id),
             id == 1 ? connected : open ? doors_on : doors_off, FrameFacts{420, 60, open}};
+}
+
+// A connection followed by one alternating door transition per datagram.
+// This makes event, frame and input numbers equal, including rejected writes.
+void advance(Panel &panel, QUdpSocket &sender, unsigned frame)
+{
+    auto bytes = QByteArray::fromHex("504701000000000001a4003cffe701e00c1c035200010000");
+    bytes[3] = frame % 2 == 0 ? 1 : 0;
+    qToBigEndian(quint32(frame), bytes.data() + 4);
+    quint16 crc = 0xffff;
+    for (int i = 0; i < 22; ++i) {
+        crc ^= quint8(bytes[i]) << 8;
+        for (int bit = 0; bit < 8; ++bit)
+            crc = quint16((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
+    }
+    qToBigEndian(crc, bytes.data() + 22);
+    panel.now += 100ms;
+    CHECK(sender.writeDatagram(bytes, QHostAddress::LocalHost, panel.run.port()) == bytes.size());
+    until([&] { return panel.trip.accepted_frames == frame; });
+    CHECK(panel.trip.frame_number == frame && panel.trip.connection == Connection::live);
+    CHECK(panel.trip.doors_alarm == (frame % 2 ? Alarm::inactive : Alarm::active));
+}
+
+// T-19.3. A is the initial connection, so label 257 in T-16 is sequence 258.
+// In the unavailable case there is no queue and we select the connection.
+void currentEviction(const QString &file, bool unavailable)
+{
+    QSemaphore paused, resume;
+    std::vector<Event> attempts;
+    QueueObserver queue;
+    queue.attempted = [&](const Event &event, std::size_t depth, bool accepted) {
+        auto expectedRow = seed(int(attempts.size()) + 1);
+        expectedRow.utc = event.utc;
+        checkEvent(event, expectedRow);
+        CHECK(accepted == (event.sequence != 258));
+        if (event.sequence >= 2 && event.sequence <= 258)
+            CHECK(depth == (accepted ? event.sequence - 1 : 256));
+        attempts.push_back(event);
+    };
+    queue.replyPosted = [&](const Event &event) {
+        if (event.sequence == 1) {
+            paused.release();
+            CHECK(resume.tryAcquire(1, 60000));
+        }
+    };
+    Panel panel(file, false, {}, std::move(queue));
+    panel.window.resize(1024, 720);
+    until([&] { return panel.root->width() == 1024 && panel.root->height() == 720; });
+    panel.click("screenButton");
+    panel.render();
+    CHECK(panel.item("historySource")->isEnabled() == !unavailable);
+    QUdpSocket sender;
+    sender.setProxy(QNetworkProxy{QNetworkProxy::NoProxy});
+    const auto before = std::chrono::floor<milliseconds>(std::chrono::system_clock::now());
+    advance(panel, sender, 1);
+    const unsigned selected = unavailable ? 1 : 258;
+    auto original = seed(selected);
+    if (unavailable) {
+        const auto rows = panel.window.scene().property("journalCards").toList();
+        CHECK(rows.size() == 1 && panel.status.storage.unsaved == 1);
+        const auto stamp = QDateTime::fromString(rows.front().toMap().value("utc").toString(),
+                                                 Qt::ISODateWithMs);
+        CHECK(stamp.isValid());
+        original.utc = UtcTime{milliseconds{stamp.toMSecsSinceEpoch()}};
+    } else {
+        CHECK(paused.tryAcquire(1, 10000));
+        until([&] { return panel.saved.size() == 1; });
+        for (unsigned i = 2; i <= selected; ++i)
+            advance(panel, sender, i);
+        CHECK(attempts.size() == selected && panel.queued.size() == 257);
+        CHECK(panel.status.storage.unsaved == 1);
+        original = attempts.back();
+    }
+    CHECK(before <= original.utc && original.utc <= std::chrono::system_clock::now());
+    panel.choose(0, original, false);
+    const auto copy = cardFor(original);
+    // An unchanged zero would not detect a reset of the reading position.
+    auto *pane = panel.item("cardScroll");
+    const auto pos = pane->mapToScene(pane->boundingRect().center()).toPoint();
+    const auto range = pane->property("maxY").toReal();
+    CHECK(range > 0 && pane->property("scrollY").toReal() == 0);
+    QWheelEvent wheel(pos, panel.window.mapToGlobal(pos), {0, -24}, {0, -120},
+                      Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(&panel.window, &wheel);
+    panel.render();
+    const auto scroll = qMin(qreal(24), range);
+    auto checkReading = [&] {
+        const auto top = panel.item("cardBody")->mapToItem(pane, QPointF{}).y();
+        CHECK(qAbs(pane->property("scrollY").toReal() - scroll) < 0.01);
+        CHECK(qAbs(top + scroll) < 0.01);
+    };
+    checkReading();
+    panel.window.transferred = [&](InputTime, const QImage &image) {
+        CHECK(!image.isNull());
+        const auto age = panel.trip.accepted_frames - selected;
+        panel.verify(copy, age < 200 ? int(age) : -1, false);
+        checkReading();
+    };
+    auto drain = [&](std::size_t expected) {
+        while (panel.saved.size() < expected) {
+            const auto n = panel.saved.size();
+            until([&] { return panel.saved.size() > n; });
+        }
+        CHECK(panel.saved.size() == expected);
+    };
+    if (!unavailable) {
+        CHECK(panel.saved.size() == 1 && panel.text("storageWarning") == "Не сохранено событий · 1");
+        resume.release();
+        drain(257);
+        checkDisk(file, panel.queued);
+    }
+    for (unsigned i = 1; i <= 201; ++i) {
+        advance(panel, sender, selected + i);
+        CHECK(panel.status.storage.unsaved == (unavailable ? selected + i : 1));
+        if (i >= 199) {
+            panel.render();
+            panel.verify(copy, i == 199 ? 199 : -1, false);
+            auto state = panel.root->property("rows");
+            if (state.metaType() == QMetaType::fromType<QJSValue>())
+                state = state.value<QJSValue>().toVariant();
+            const auto rows = state.toList();
+            CHECK(rows.size() == 200);
+            unsigned sequence = selected + i;
+            for (const auto &entry : rows) {
+                const auto key = QStringLiteral("01000000-0000-0000-0000-000000000000/")
+                                 + QString::number(sequence--);
+                CHECK(entry.toMap().value("key").toString() == key);
+            }
+        }
+    }
+    if (!unavailable)
+        drain(458);
+    panel.window.transferred = {};
+    panel.click("closeCard");
+    panel.render();
+    CHECK(!panel.item("card")->isVisible() && panel.root->property("selectedIndex").toInt() == -1);
+    const auto current = panel.window.scene().property("journalCards").toList();
+    CHECK(current.size() == 200);
+    const auto newest = current.front().toMap();
+    auto replacement = seed(selected + 201);
+    const auto stamp = QDateTime::fromString(newest.value("utc").toString(), Qt::ISODateWithMs);
+    CHECK(stamp.isValid());
+    replacement.utc = UtcTime{milliseconds{stamp.toMSecsSinceEpoch()}};
+    panel.choose(0, replacement, false);
+    panel.click("toggleJournal");
+    panel.render();
+    panel.click("toggleJournal");
+    panel.render();
+    CHECK(!panel.item("card")->isVisible() && panel.root->property("selectedIndex").toInt() == -1);
+    panel.close();
+    if (unavailable) {
+        CHECK(attempts.empty() && panel.queued.empty() && panel.saved.empty());
+    } else {
+        CHECK(attempts.size() == 459 && panel.saved.size() == 458);
+        attempts.erase(attempts.begin() + 257);
+        checkDisk(file, attempts);
+    }
+    std::printf("PASS selection current=%u additions=199,200,201\n", selected);
+}
+
+// T-19.5. Seed the previous run, then add a real connection as row 10,000.
+// First roll back after deletion, then commit the next transition.
+void oldestCopy(const QString &file)
+{
+    {
+        HistoryStore schema;
+        CHECK(schema.open(file).isEmpty());
+    }
+    const auto name = QStringLiteral("selection_seed");
+    {
+        auto db = QSqlDatabase::addDatabase("QSQLITE", name);
+        db.setDatabaseName(file);
+        CHECK(db.open());
+        QSqlQuery query(db);
+        CHECK(query.exec(QStringLiteral(R"sql(
+            WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<9999)
+            INSERT INTO events(run,sequence,session,utc_ms,frame,kind,speed,speed_limit,doors)
+            SELECT X'02000000000000000000000000000000',CAST(x AS TEXT),1,x,x,
+                   CASE WHEN x=1 THEN 0 WHEN x%2=0 THEN 3 ELSE 4 END,420,60,1-(x%2)
+              FROM n ORDER BY x
+        )sql")));
+    }
+    QSqlDatabase::removeDatabase(name);
+    std::vector<Event> disk;
+    for (int n = 1; n <= 9999; ++n) {
+        auto event = seed(n);
+        event.run_id = {2};
+        disk.push_back(event);
+    }
+    const auto first = disk.front();
+    const auto copy = cardFor(first);
+    std::atomic<int> deletions{};
+    Panel panel(file, false, [&](WriteStep step) {
+        return step != WriteStep::evicted || ++deletions != 1;
+    });
+    QUdpSocket sender;
+    sender.setProxy(QNetworkProxy{QNetworkProxy::NoProxy});
+    advance(panel, sender, 1);
+    until([&] { return panel.saved.size() == 1; });
+    auto connection = seed(1);
+    connection.utc = panel.saved.front().utc;
+    checkEvent(panel.saved.front(), connection);
+    disk.push_back(connection);
+    checkDisk(file, disk);
+    panel.click("screenButton");
+    panel.render();
+    auto walk = [&](bool initial, int newest) {
+        panel.read(initial ? "historySource" : "historyRefresh", {});
+        for (int pageNumber = 0; pageNumber < 200; ++pageNumber) {
+            panel.ready();
+            const auto rows = panel.history().value("rows").toList();
+            CHECK(rows.size() == 50);
+            int index = 9999 - pageNumber * 50;
+            for (const auto &entry : rows)
+                CHECK(entry.toMap().value("key").toString() == cardFor(disk[index--]).key);
+            if (!initial) {
+                const bool back = newest == 10000 && pageNumber == 199;
+                panel.verify(copy, back ? 49 : -1, true, true);
+            }
+            if (pageNumber != 199)
+                panel.read("historyNext", newest - pageNumber * 50 - 49);
+        }
+        const auto last = panel.history();
+        panel.read("historyNext", newest - 9999);
+        until([&] { return !panel.history().value("loading").toBool(); });
+        panel.render();
+        CHECK(panel.history().value("end").toBool() && panel.history().value("error").toString().isEmpty());
+        CHECK(panel.history().value("page") == last.value("page"));
+        CHECK(panel.history().value("rows") == last.value("rows"));
+    };
+    walk(true, 10000);
+    panel.choose(49, first, true);
+    panel.window.transferred = [&](InputTime, const QImage &image) {
+        CHECK(!image.isNull());
+        const auto rows = panel.history().value("rows").toList();
+        CHECK(rows.size() == 50);
+        const bool onPage = rows.back().toMap().value("key").toString() == copy.key;
+        panel.verify(copy, onPage ? 49 : -1, true, true);
+    };
+    for (unsigned frame : {2u, 3u}) {
+        const auto page = panel.history();
+        const bool commit = frame == 3;
+        advance(panel, sender, frame);
+        until([&] { return panel.saved.size() + panel.status.storage.unsaved == frame; });
+        CHECK(deletions == int(frame - 1) && panel.status.storage.unsaved == 1);
+        CHECK(panel.saved.size() == frame - 1 && panel.queued.size() == frame);
+        auto transition = seed(frame);
+        transition.utc = panel.queued.back().utc;
+        checkEvent(panel.queued.back(), transition);
+        panel.render();
+        CHECK(panel.text("storageWarning") == "Не сохранено событий · 1");
+        CHECK(panel.history() == page);
+        panel.verify(copy, 49, true);
+        if (commit) {
+            disk.erase(disk.begin());
+            checkEvent(panel.saved.back(), transition);
+            disk.push_back(transition);
+        }
+        checkDisk(file, disk, commit ? 2 : 1);
+        walk(false, commit ? 10001 : 10000);
+        if (!commit)
+            panel.choose(49, first, true);
+    }
+    panel.window.transferred = {};
+    panel.choose(49, disk.front(), true);
+    panel.close();
+    CHECK(panel.queued.size() == 3 && panel.saved.size() == 2);
+    checkDisk(file, disk, 2);
+    std::puts("PASS selection oldest=1 rollback=1 commit=1 rows=10000");
 }
 
 void page(Panel &panel, int first)
@@ -657,7 +963,7 @@ void delivery(const QString &file)
         auto db = QSqlDatabase::addDatabase("QSQLITE", name);
         db.setDatabaseName(file);
         CHECK(db.open());
-        Panel panel(file, false, true);
+        Panel panel(file, true);
         panel.click("screenButton");
         panel.render();
         panel.read("historySource", {});
@@ -692,5 +998,11 @@ int main(int argc, char **argv)
     QTemporaryDir directory;
     CHECK(directory.isValid());
     cards(directory.filePath("cards.sqlite"), directory.filePath("rollback.sqlite"));
+    const auto atLimit = directory.filePath("limit.sqlite");
+    checkDisk(atLimit, record(atLimit, false, true));
+    std::puts("PASS selection T-09 speed=59.0,60.0 transitions=4,3");
     delivery(directory.filePath("delay.sqlite"));
+    currentEviction(directory.filePath("missing/no.sqlite"), true);
+    currentEviction(directory.filePath("queue.sqlite"), false);
+    oldestCopy(directory.filePath("full.sqlite"));
 }

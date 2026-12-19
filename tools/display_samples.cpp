@@ -2,7 +2,10 @@
 #include "panel.hpp"
 #include "event_card.hpp"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QFont>
+#include <QRawFont>
 #include <QQuickItem>
 #include <QQuickView>
 
@@ -14,6 +17,8 @@ namespace measure {
 pg_frame expectedFrame(unsigned number, Mode mode)
 {
     pg_frame frame{number, 720, 80, 0, 100, 2800, 2300, 1, false};
+    if (mode == Mode::outage && number == 2)
+        frame.speed_limit_kmh = 60;
     if (number <= 100)
         return frame;
     const int i = int(number) - 101;
@@ -85,7 +90,8 @@ void checkPixels(QQuickView &view, const QImage &image, Regions &regions, const 
         reinterpret_cast<const char *>(area.constBits()), area.sizeInBytes()), QCryptographicHash::Sha256);
     auto &table = regions[name];
     if (table.contains(key) && table.value(key) != value)
-        throw std::runtime_error("Distinct readings have identical pixels");
+        throw std::runtime_error(QStringLiteral("%1 has identical pixels for %2 and %3")
+            .arg(name, table.value(key), value).toStdString());
     table.insert(key, value);
 }
 
@@ -109,6 +115,20 @@ void checkReadings(QQuickView &view, const pg_frame &f)
                                     + QStringLiteral("Превышение скорости"));
 }
 
+void checkLoss(QQuickView &view)
+{
+    verifyLabel(view, "status", QStringLiteral("Нет связи"));
+    verifyLabel(view, "frame", QStringLiteral("4"));
+    for (const auto name : {"speed", "doors", "effort"})
+        verifyLabel(view, name, QStringLiteral("—"));
+    verifyLabel(view, "limit", QStringLiteral("Лимит  —  км/ч"));
+    verifyLabel(view, "pressure", QStringLiteral("—  кПа"));
+    verifyLabel(view, "voltage", QStringLiteral("—  В"));
+    verifyLabel(view, "distance", QStringLiteral("—  м"));
+    verifyLabel(view, "speedAlarm", QStringLiteral("✓  Превышение скорости"));
+    verifyLabel(view, "doorsAlarm", QStringLiteral("✓  Двери открыты в движении"));
+}
+
 } // namespace
 
 DisplaySamples::DisplaySamples(Mode mode, QSize size, unsigned last) : size_(size)
@@ -123,17 +143,25 @@ DisplaySamples::DisplaySamples(Mode mode, QSize size, unsigned last) : size_(siz
     reference.resize(size);
     reference.create();
     reference.rootObject()->setSize(size);
+    const auto *status = reference.rootObject()->findChild<QQuickItem *>(QStringLiteral("status"));
+    if (!status)
+        throw std::runtime_error("No calibration status");
+    const auto font = QRawFont::fromFont(status->property("font").value<QFont>());
+    if (!font.isValid() || !font.supportsCharacter(0x0032u) || !font.supportsCharacter(0x0416u))
+        throw std::runtime_error("Calibration requires digits and Cyrillic glyphs");
     Regions regions;
     for (unsigned n = 0; n <= last; ++n) {
+        const auto at = Time{} + std::chrono::milliseconds(100 * n +
+            (mode == Mode::outage && n > 4 ? 2900 : 0));
         if (n) {
             const auto f = expectedFrame(n, mode);
             const peregon::TelemetryInput row{n, 1, f.speed_tenths_kmh, f.speed_limit_kmh,
                 f.effort_percent, f.pressure_kpa, f.voltage_v, f.distance_m, f.doors_open};
-            if (model.ingest(row, Time{} + std::chrono::milliseconds(100 * n))
-                != peregon::IngestResult::accepted)
+            if (model.ingest(row, at) != peregon::IngestResult::accepted)
                 throw std::runtime_error("Invalid reference input");
             update_panel(reference, model.snapshot(), {}, source, {});
         }
+        QCoreApplication::processEvents();
         const auto rendered = reference.grabWindow();
         if (n) {
             checkReadings(reference, expectedFrame(n, mode));
@@ -145,6 +173,19 @@ DisplaySamples::DisplaySamples(Mode mode, QSize size, unsigned last) : size_(siz
         if (key.isEmpty() || index_.contains(key))
             throw std::runtime_error("Missing or indistinguishable reference image");
         index_.insert(key, int(n));
+        if (mode == Mode::outage && n == 4) {
+            model.advance(at + std::chrono::milliseconds(1500));
+            update_panel(reference, model.snapshot(), {}, source, {});
+            const auto lost = reference.grabWindow();
+            checkLoss(reference);
+            for (const auto name : {"status", "speed", "limit", "pressure", "voltage", "distance",
+                                    "frame", "doors", "effort", "speedAlarm", "doorsAlarm"})
+                checkPixels(reference, lost, regions, QString::fromLatin1(name));
+            const auto lostKey = signature(lost, size_);
+            if (lostKey.isEmpty() || index_.contains(lostKey))
+                throw std::runtime_error("Missing or indistinguishable loss image");
+            index_.insert(lostKey, lostImage);
+        }
         if (n == 1 && mode == Mode::dynamic) {
             update_panel(reference, model.snapshot(), {}, source, model.journal());
             auto *root = reference.rootObject();

@@ -137,6 +137,9 @@ if(PEREGON_WITH_QT)
         add_executable(panel_probe tools/panel_probe.cpp tools/display_samples.cpp tools/load_input.cpp)
         target_link_libraries(panel_probe PRIVATE peregon_panel peregon_decoder Qt6::Test)
         add_test(NAME probe.calibration COMMAND panel_probe calibrate)
+        add_test(NAME probe.outage COMMAND panel_probe outage-check)
+        set_tests_properties(probe.outage PROPERTIES TIMEOUT 45 LABELS integration
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=1")
 
         add_executable(layout_test tests/layout_test.cpp)
         target_link_libraries(layout_test PRIVATE peregon_panel Qt6::Test)
@@ -149,5 +152,11 @@ if(PEREGON_WITH_QT)
         add_test(NAME panel.history COMMAND panel_history_test)
         set_tests_properties(panel.startup panel.history PROPERTIES TIMEOUT 30
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+        if(WIN32)
+            # Qt offscreen on Windows uses FreeType with a separate font directory.
+            file(TO_CMAKE_PATH "$ENV{SystemRoot}/Fonts" system_fonts)
+            set_property(TEST panel.startup panel.history panel.layout probe.calibration probe.outage
+                APPEND PROPERTY ENVIRONMENT "QT_QPA_FONTDIR=${system_fonts}")
+        endif()
     endif()
 endif()

@@ -6,18 +6,18 @@ from tools.run_tests import verify
 
 class CTestReportTest(unittest.TestCase):
     def setUp(self):
-        self.suite = ET.Element("testsuite", tests="17")
+        self.suite = ET.Element("testsuite", tests="18")
         for name in ("decoder.frame_crc", "model.startup", "model.events", "input.dispatcher",
                      "simulator.protocol", "input.udp", "input.loop",
                      "history.view", "history.store", "history.worker", "panel.history", "http.server",
                      "probe.calibration", "panel.layout",
-                     "panel.cards", "simulator.acceptance", "panel.startup"):
+                     "panel.cards", "probe.outage", "simulator.acceptance", "panel.startup"):
             ET.SubElement(self.suite, "testcase", name=name, status="run")
 
     def test_core_only(self):
         verify(self.suite, core_only=False, full=True)
         for case in list(self.suite):
-            if case.get("name") in {"simulator.acceptance", "panel.cards", "panel.startup", "panel.history", "http.server",
+            if case.get("name") in {"simulator.acceptance", "probe.outage", "panel.cards", "panel.startup", "panel.history", "http.server",
                                      "probe.calibration", "panel.layout",
                                      "input.udp", "input.loop", "history.store", "history.worker"}:
                 self.suite.remove(case)
@@ -27,11 +27,20 @@ class CTestReportTest(unittest.TestCase):
             verify(self.suite, core_only=False, full=True)
 
     def test_fast_may_exclude_acceptance(self):
-        self.suite.remove(self.suite[-2])
+        for name in ("simulator.acceptance", "probe.outage"):
+            self.suite.remove(self.suite.find(f"testcase[@name='{name}']"))
         self.suite.set("tests", "16")
         verify(self.suite, core_only=False, full=False)
         with self.assertRaises(ValueError):
             verify(self.suite, core_only=False, full=True)
+
+    def test_missing_integration(self):
+        for name in ("simulator.acceptance", "probe.outage"):
+            suite = ET.fromstring(ET.tostring(self.suite))
+            suite.remove(suite.find(f"testcase[@name='{name}']"))
+            suite.set("tests", str(len(suite)))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                verify(suite, core_only=False, full=True)
 
     def test_skipped_or_failed_among_passed(self):
         for status in ("disabled", "notrun", "fail"):
@@ -44,7 +53,7 @@ class CTestReportTest(unittest.TestCase):
             verify(self.suite, core_only=False, full=True)
 
     def test_partial_report_and_duplicate(self):
-        self.suite.set("tests", "18")
+        self.suite.set("tests", "19")
         with self.assertRaises(ValueError):
             verify(self.suite, core_only=False, full=True)
         ET.SubElement(self.suite, "testcase", name="model.startup", status="run")

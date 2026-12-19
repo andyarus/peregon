@@ -16,11 +16,18 @@
 #include <QTest>
 #include <QWheelEvent>
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace {
 using namespace peregon;
 using namespace std::chrono_literals;
 QString scenario;
-#define CHECK(expr) do { if (!(expr)) qFatal("%s:%d %s", qPrintable(scenario), __LINE__, #expr); } while (false)
+QString context;
+#define CHECK(expr) do { if (!(expr)) { \
+    std::fprintf(stderr, "%s:%d %s [%s]\n", qPrintable(scenario), __LINE__, #expr, qPrintable(context)); \
+    std::exit(EXIT_FAILURE); \
+} } while (false)
 QQuickItem *findItem(QQuickItem *item, const QString &name)
 {
     if (item->objectName() == name) return item;
@@ -39,6 +46,8 @@ struct Layout {
         const auto r = item->mapRectToScene({0, 0, item->width(), item->height()});
         const auto name = item->objectName();
         const auto text = item->property("text").toString();
+        context = QString("%1 %2 %3x%4 at %5,%6").arg(name, text.left(40))
+            .arg(r.width()).arg(r.height()).arg(r.x()).arg(r.y());
         const auto px = item->property("font").value<QFont>().pixelSize()
                       * item->mapRectToScene({0, 0, 1, 1}).height();
         regions.append(QJsonArray{name, r.x(), r.y(), r.width(), r.height(), px, text});
@@ -69,6 +78,7 @@ struct Layout {
 struct Panel : QQuickView {
     QQuickItem *visible(const QString &name)
     {
+        context = name;
         auto *item = findItem(rootObject(), name);
         CHECK(item && item->isVisible() && item->width() > 0 && item->height() > 0);
         return item;
@@ -189,6 +199,10 @@ struct Panel : QQuickView {
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
+#ifdef Q_OS_WIN
+    if (QGuiApplication::platformName() == QStringLiteral("offscreen"))
+        QGuiApplication::setFont(QFont(QStringLiteral("Arial")));
+#endif
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
     const auto directory = app.arguments().value(1);
     CHECK(argc <= 2 && (directory.isEmpty() || QDir().mkpath(directory)));

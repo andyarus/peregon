@@ -23,7 +23,8 @@ std::array<uint8_t, PG_FRAME_SIZE> packet(int position, Mode mode)
         bytes[offset + 1] = static_cast<uint8_t>(value);
     };
     const bool warm = position < 0;
-    const bool reduced = mode != Mode::baseline && position >= 200;
+    const bool reduced = mode == Mode::outage ? position == -99
+                                              : mode != Mode::baseline && position >= 200;
     const int step = reduced && mode == Mode::dynamic ? position - 200 : 0;
     bytes[3] = step % 2;
     put(6, position + 101); // The high word of the frame number is always zero.
@@ -56,22 +57,20 @@ Time tick(Time due, std::chrono::milliseconds period)
     return started;
 }
 
-} // namespace
-
-std::vector<Sent> transmit(quint16 udpPort, Time begin, Mode mode)
+std::vector<Sent> sendSeries(quint16 udpPort, Mode mode, unsigned count, const auto &due)
 {
     std::vector<Sent> sent;
-    sent.reserve(700);
+    sent.reserve(count);
     QUdpSocket socket;
     socket.setProxy(QNetworkProxy::NoProxy);
     if (!socket.bind(QHostAddress::LocalHost, 0, QUdpSocket::DontShareAddress))
         throw std::runtime_error("Cannot bind UDP sender");
-    for (int position = -100; position < 600; ++position) {
-        const auto bytes = packet(position, mode);
+    for (unsigned n = 1; n <= count; ++n) {
+        const auto bytes = packet(int(n) - 101, mode);
         pg_frame fields{};
         if (pg_decode_frame(bytes.data(), bytes.size(), &fields) != PG_DECODE_OK)
             throw std::runtime_error("Invalid generated frame");
-        const auto started = tick(begin + position * 100ms, 100ms);
+        const auto started = tick(due(n), 100ms);
         if (socket.writeDatagram(reinterpret_cast<const char *>(bytes.data()), PG_FRAME_SIZE,
                                  QHostAddress::LocalHost, udpPort) != PG_FRAME_SIZE)
             throw std::runtime_error("Failed UDP transmission");
@@ -80,17 +79,29 @@ std::vector<Sent> transmit(quint16 udpPort, Time begin, Mode mode)
     return sent;
 }
 
-std::vector<Reply> pollStatus(quint16 httpPort, Time begin)
+} // namespace
+
+std::vector<Sent> transmit(quint16 udpPort, Time begin, Mode mode)
+{
+    return sendSeries(udpPort, mode, 700, [begin](unsigned n) { return begin + (int(n) - 101) * 100ms; });
+}
+
+std::vector<Sent> transmitOutage(quint16 udpPort, const std::function<Time(unsigned)> &due)
+{
+    return sendSeries(udpPort, Mode::outage, outageFrames, due);
+}
+
+std::vector<Reply> pollStatus(quint16 httpPort, Time begin, int count)
 {
     const QByteArray request = "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:" +
         QByteArray::number(httpPort) + "\r\nConnection: close\r\n\r\n";
     std::vector<Reply> replies;
-    replies.reserve(1200);
+    replies.reserve(count);
     QEventLoop loop;
     QTimer timeout;
     timeout.setSingleShot(true);
     QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
-    for (int i = 0; i < 1200; ++i) {
+    for (int i = 0; i < count; ++i) {
         QTcpSocket socket;
         socket.setProxy(QNetworkProxy::NoProxy);
         socket.setReadBufferSize(65536);

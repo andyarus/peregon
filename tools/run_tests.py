@@ -11,7 +11,7 @@ def verify(suite, *, core_only, full):
     required = {"decoder.frame_crc", "model.startup", "model.events",
                 "input.dispatcher", "simulator.protocol", "history.view"}
     if full and not core_only:
-        required.add("simulator.acceptance")
+        required.update({"simulator.acceptance", "probe.outage"})
     if not core_only:
         required.update({"input.udp", "input.loop", "panel.startup", "panel.cards",
                          "history.store", "history.worker", "panel.history", "http.server",

@@ -17,13 +17,15 @@ HistorySession::HistorySession(QString file, peregon::WriteObserver observe)
               if (!status_.closing)
                   emit initialized();
           },
-          [this](const peregon::Event &, const QString &error) {
+          [this](const peregon::Event &event, const QString &error) {
               if (!status_.closing)
                   emit handlingReply();
               --pending_;
               if (!error.isEmpty()) {
                   writeError_ = QStringLiteral("Ошибка записи · ") + error;
                   lost();
+              } else if (observedWrite) {
+                  observedWrite(event, true);
               }
               emit serviceReply();
               complete();
@@ -72,6 +74,8 @@ void HistorySession::record(const peregon::Event &event)
         lost();
     } else {
         ++pending_;
+        if (observedWrite)
+            observedWrite(event, false);
     }
 }
 

@@ -25,6 +25,10 @@ public:
         if (http_)
             http_->observeAccess(std::move(trace));
     }
+    void onWrite(std::function<void(const peregon::Event &, bool)> observer)
+    {
+        history_.observedWrite = std::move(observer);
+    }
     Presentation &window() { return window_; }
     const peregon::StatusServer *httpServer() const { return http_.get(); }
     quint16 httpPort() const { return httpPort_; }

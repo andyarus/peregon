@@ -7,8 +7,10 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 
-def verify(suite, *, core_only):
-    required = {"decoder.frame_crc", "model.startup"}
+def verify(suite, *, core_only, full):
+    required = {"decoder.frame_crc", "model.startup", "simulator.protocol"}
+    if full and not core_only:
+        required.add("simulator.acceptance")
     if not core_only:
         required.add("panel.startup")
 
@@ -44,7 +46,7 @@ def main():
         if args.fast:
             command.extend(["-LE", "^(slow|integration)$"])
         subprocess.run(command, check=True)
-        verify(ET.parse(report).getroot(), core_only=args.core_only)
+        verify(ET.parse(report).getroot(), core_only=args.core_only, full=not args.fast)
 
 
 if __name__ == "__main__":

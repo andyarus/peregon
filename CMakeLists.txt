@@ -21,6 +21,8 @@ add_library(peregon_model STATIC core/model/trip.cpp)
 target_include_directories(peregon_model PUBLIC core/model)
 
 if(BUILD_TESTING)
+    find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+
     add_executable(decoder_test tests/decoder_test.cpp)
     target_link_libraries(decoder_test PRIVATE peregon_decoder)
     add_test(NAME decoder.frame_crc COMMAND decoder_test)
@@ -28,6 +30,21 @@ if(BUILD_TESTING)
     add_executable(model_test tests/model_test.cpp)
     target_link_libraries(model_test PRIVATE peregon_model)
     add_test(NAME model.startup COMMAND model_test)
+
+    add_test(
+        NAME simulator.protocol
+        COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests -p test_simulator.py
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(simulator.protocol PROPERTIES TIMEOUT 30)
+
+    if(PEREGON_WITH_QT)
+        add_test(
+            NAME simulator.acceptance
+            COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests
+                    -p test_simulator_acceptance.py
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+        set_tests_properties(simulator.acceptance PROPERTIES TIMEOUT 210 LABELS integration)
+    endif()
 endif()
 
 if(PEREGON_WITH_QT)

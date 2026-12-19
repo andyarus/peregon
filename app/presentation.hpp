@@ -20,6 +20,10 @@ public:
                  const PanelSourceStatus &);
     void stop();
     std::function<bool()> allowClose;
+    // Optional bench observer. The time is sampled after the real backing-store flush.
+    std::function<void(peregon::InputTime, const QImage &)> transferred;
+    std::function<void(const peregon::TripSnapshot &, const peregon::InputStats &,
+                       const PanelSourceStatus &)> presentedState;
     QQuickView &scene() { return view_; }
     [[nodiscard]] bool finalStatusShown() const { return finalShown_; }
     [[nodiscard]] std::uint64_t transfers() const { return transfers_; }

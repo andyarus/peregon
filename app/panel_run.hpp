@@ -16,6 +16,15 @@ public:
              Presentation::Clock clock = std::chrono::steady_clock::now,
              std::optional<quint16> httpPort = std::nullopt);
     void start();
+    void onAccepted(std::function<void(std::uint32_t, peregon::InputTime)> observer)
+    {
+        model_.onAccepted(std::move(observer));
+    }
+    void onAccess(std::function<void(bool)> trace)
+    {
+        if (http_)
+            http_->observeAccess(std::move(trace));
+    }
     Presentation &window() { return window_; }
     const peregon::StatusServer *httpServer() const { return http_.get(); }
     quint16 httpPort() const { return httpPort_; }

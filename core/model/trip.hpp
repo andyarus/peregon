@@ -122,6 +122,10 @@ public:
     // All timestamps come from the same monotonic clock, in processing order.
     // Invoked after each insertion, including multiple transitions in a single frame.
     void onEvent(std::function<void(const Event &)> sink) { sink_ = std::move(sink); }
+    void onAccepted(std::function<void(std::uint32_t, InputTime)> observer)
+    {
+        accepted_ = std::move(observer);
+    }
     void advance(InputTime time);
     [[nodiscard]] IngestResult ingest(const TelemetryInput &input, InputTime read_at);
     [[nodiscard]] IngestResult reject(InputFailure failure, InputTime read_at);
@@ -141,6 +145,7 @@ private:
     std::uint64_t sequence_{};
     std::deque<Event> journal_;
     std::function<void(const Event &)> sink_;
+    std::function<void(std::uint32_t, InputTime)> accepted_;
 };
 
 } // namespace peregon

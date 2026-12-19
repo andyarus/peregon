@@ -131,6 +131,8 @@ IngestResult TripModel::ingest(const TelemetryInput &input, InputTime read_at)
                 EventType::doors_on, EventType::doors_off);
     const int threshold = snapshot_.speed_alarm == Alarm::inactive ? limit : limit - 10;
     updateAlarm(snapshot_.speed_alarm, speed > threshold, EventType::speed_on, EventType::speed_off);
+    if (accepted_)
+        accepted_(frame_number, read_at);
     return IngestResult::accepted;
 }
 

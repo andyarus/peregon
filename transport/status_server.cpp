@@ -53,6 +53,8 @@ void StatusServer::publish(QByteArray compactJson)
 {
     std::lock_guard lock(mutex_);
     latest_.swap(compactJson);
+    if (trace_)
+        trace_(true);
 }
 
 void StatusServer::readRequest(QTcpSocket *client)
@@ -83,6 +85,8 @@ void StatusServer::readRequest(QTcpSocket *client)
         // Implicit sharing keeps this revision alive across concurrent publications.
         std::lock_guard lock(mutex_);
         body = latest_;
+        if (trace_)
+            trace_(false);
     }
     if (body.isEmpty())
         return respond(client, "503 Service Unavailable");

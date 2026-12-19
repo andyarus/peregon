@@ -134,6 +134,16 @@ if(PEREGON_WITH_QT)
         add_executable(panel_test tests/panel_test.cpp)
         target_link_libraries(panel_test PRIVATE peregon_panel Qt6::Test)
         add_test(NAME panel.startup COMMAND panel_test)
+        add_executable(panel_probe tools/panel_probe.cpp tools/display_samples.cpp tools/load_input.cpp)
+        target_link_libraries(panel_probe PRIVATE peregon_panel peregon_decoder Qt6::Test)
+        add_test(NAME probe.calibration COMMAND panel_probe calibrate)
+
+        add_executable(layout_test tests/layout_test.cpp)
+        target_link_libraries(layout_test PRIVATE peregon_panel Qt6::Test)
+        add_test(NAME panel.layout COMMAND layout_test)
+        set_tests_properties(panel.layout probe.calibration PROPERTIES TIMEOUT 120
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=1")
+
         add_executable(panel_history_test tests/panel_history_test.cpp)
         target_link_libraries(panel_history_test PRIVATE peregon_panel Qt6::Test)
         add_test(NAME panel.history COMMAND panel_history_test)

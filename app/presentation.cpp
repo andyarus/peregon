@@ -40,6 +40,8 @@ void Presentation::publish(const peregon::TripModel &model, const peregon::Input
         deadline_ = model.lastAccepted().value() + peregon::freshness_limit;
     finalReady_ = source.storage.done;
     update_panel(view_, state, stats, source, model.journal());
+    if (presentedState)
+        presentedState(state, stats, source);
     redraw();
 }
 
@@ -85,6 +87,9 @@ void Presentation::transfer()
         QPainter painter(store_.paintDevice());
         painter.drawImage(QRect(QPoint(), size()), pixels);
     }
+    QImage observed;
+    if (transferred && store_.paintDevice()->devType() == QInternal::Image)
+        observed = static_cast<QImage *>(store_.paintDevice())->copy();
     store_.endPaint();
 
     // Reject the entire prepared buffer, including redraws of the same data.
@@ -95,6 +100,8 @@ void Presentation::transfer()
         return;
     }
     store_.flush(area);
+    if (transferred)
+        transferred(now_(), observed);
     finalShown_ = finalReady_;
     ++transfers_;
     QMetaObject::invokeMethod(view_.rootObject(), "framePresented", Qt::DirectConnection);

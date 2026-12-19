@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <source_location>
 #include <utility>
 
 namespace {
@@ -26,14 +27,19 @@ const QByteArray get = partial + "\r\n";
 const QByteArray first = R"({"revision":1,"age_ms":85})";
 const QByteArray second = R"({"revision":2,"age_ms":1510})";
 
-void until(auto done, int timeoutMs = 3000)
+void until(auto done, int timeoutMs = 3000,
+           std::source_location site = std::source_location::current())
 {
     QDeadlineTimer deadline(timeoutMs);
     while (!done() && !deadline.hasExpired()) {
         QCoreApplication::processEvents();
         QThread::msleep(1);
     }
-    CHECK(done());
+    if (!done()) {
+        std::fprintf(stderr, "Timeout after %d ms at status_server_test.cpp:%u in %s\n",
+                     timeoutMs, unsigned(site.line()), site.function_name());
+        std::exit(EXIT_FAILURE);
+    }
 }
 
 void sendRequest(QTcpSocket &socket, quint16 port, const QByteArray &request)
@@ -68,6 +74,7 @@ void checkBody(const QByteArray &response, const QByteArray &expected)
 struct Fixture {
     quint16 port{};
     int clients{};
+    int partials{};
     bool finished{};
     StatusServer server;
 
@@ -81,6 +88,7 @@ struct Fixture {
             CHECK(count >= 0 && count <= 8);
             clients = count;
         });
+        QObject::connect(&server, &StatusServer::partialRequest, &server, [this] { ++partials; });
         QObject::connect(&server, &QThread::finished, &server, [this] { finished = true; });
         server.start();
         until([&] { return port != 0; });
@@ -90,10 +98,11 @@ struct Fixture {
     void hold(QTcpSocket &socket)
     {
         const int count = clients;
+        const int received = partials;
         sendRequest(socket, port, partial);
         until([&] {
-            return clients == count + 1 && socket.state() == QAbstractSocket::ConnectedState &&
-                   socket.bytesToWrite() == 0;
+            return clients == count + 1 && partials == received + 1
+                && socket.state() == QAbstractSocket::ConnectedState && socket.bytesToWrite() == 0;
         });
         CHECK(!socket.bytesAvailable());
     }
@@ -181,7 +190,9 @@ void shutdown(int count)
     QTcpSocket probe;
     probe.setProxy(QNetworkProxy{QNetworkProxy::NoProxy});
     probe.connectToHost(QHostAddress::LocalHost, f.port);
-    until([&] { return probe.state() == QAbstractSocket::UnconnectedState; });
+    // Windows can retry a refused connection. This is a separate OS probe
+    // after the bounded server shutdown and all client disconnects.
+    until([&] { return probe.state() == QAbstractSocket::UnconnectedState; }, 8000);
     CHECK(probe.error() == QAbstractSocket::ConnectionRefusedError);
 }
 

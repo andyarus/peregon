@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <source_location>
 
 namespace {
 using namespace peregon;
@@ -31,12 +32,16 @@ using namespace std::chrono_literals;
     std::exit(EXIT_FAILURE); \
 } } while (false)
 
-void until(auto done)
+void until(auto done, std::source_location caller = std::source_location::current())
 {
     QDeadlineTimer deadline(8000);
     while (!done() && !deadline.hasExpired())
         QTest::qWait(5);
-    CHECK(done());
+    if (!done()) {
+        std::fprintf(stderr, "panel_history_test.cpp:%u: timeout in %s after 8000 ms\n",
+                     static_cast<unsigned>(caller.line()), caller.function_name());
+        std::exit(EXIT_FAILURE);
+    }
 }
 
 QQuickItem *findItem(QQuickItem *item, const QString &name)
@@ -359,8 +364,22 @@ void combinedFailures(const QString &file)
     CHECK(model.journal()[0].type == EventType::speed_on);
     CHECK(model.journal()[1].type == EventType::doors_off);
     CHECK(session.status().unsaved == 1);
+    // Observe progress on the GUI thread. Each successful SQLite commit
+    // must produce a distinct acknowledgement after the initial rollback.
+    int acknowledged = 0;
+    session.observedWrite = [&](const Event &event, bool saved) {
+        if (saved) {
+            ++acknowledged;
+            CHECK(event.sequence == static_cast<unsigned>(acknowledged + 1));
+        }
+    };
     release.release();
-    until([&] { return commits == 256 && session.status().unsaved == 2; });
+    while (acknowledged < 256) {
+        const int before = acknowledged;
+        until([&] { return acknowledged > before; });
+    }
+    CHECK(acknowledged == 256 && commits == 256 && session.status().unsaved == 2);
+    session.observedWrite = {};
     ingest(257, 590, false);
     session.shutdown();
     until([&] { return session.status().done; });

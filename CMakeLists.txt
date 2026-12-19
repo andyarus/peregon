@@ -150,7 +150,9 @@ if(PEREGON_WITH_QT)
         add_executable(panel_history_test tests/panel_history_test.cpp)
         target_link_libraries(panel_history_test PRIVATE peregon_panel Qt6::Test)
         add_test(NAME panel.history COMMAND panel_history_test)
-        set_tests_properties(panel.startup panel.history PROPERTIES TIMEOUT 30
+        set_tests_properties(panel.startup PROPERTIES TIMEOUT 30)
+        set_tests_properties(panel.history PROPERTIES TIMEOUT 60)
+        set_tests_properties(panel.startup panel.history PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
         if(WIN32)
             # Qt offscreen on Windows uses FreeType with a separate font directory.

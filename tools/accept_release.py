@@ -45,7 +45,7 @@ def commands(group, binaries, output, scenarios):
 def validate(name, log, output):
     lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
     if name in ("load", "dynamic", "dynamic-small", "history", "history-small", "outages-load"):
-        count, requests = (10, 120) if name == "outages-load" else (1, 1200)
+        count, requests = (10, 140) if name == "outages-load" else (1, 1200)
         timings = [line for line in lines if line.startswith("http,")]
         if len(timings) != count:
             raise ValueError("Missing HTTP series")
@@ -70,6 +70,24 @@ def validate(name, log, output):
         if not {"disconnect passed", "default passed", "custom passed"}.issubset(lines):
             raise ValueError("Missing port configuration")
     elif name.startswith("outages"):
+        if name == "outages-load":
+            spans = [line for line in lines if line.startswith("coverage,")]
+            if len(spans) != 10:
+                raise ValueError("Missing HTTP coverage")
+            previous_end = -1
+            for line in spans:
+                span = re.fullmatch(
+                    r"coverage,first_us=(\d+),insert_us=(\d+),lost_us=(\d+),frame5_us=(\d+),"
+                    r"restored_us=(\d+),release_us=(\d+),last_us=(\d+)", line)
+                if not span:
+                    raise ValueError("Invalid HTTP coverage")
+                first, insert, loss, frame, recovery, release, last = map(int, span.groups())
+                # First and last starts belong to slots 0 and 139. Allow
+                # equality at the microsecond limits after truncation.
+                if not (previous_end < first < insert <= loss < frame <= recovery < release <= last
+                        and release - insert >= 5_000_000 and 6_900_000 <= last - first <= 7_000_000):
+                    raise ValueError("HTTP did not cover the delayed transaction")
+                previous_end = last
         trials = [int(line.split(",")[1]) for line in lines if line.startswith("outage,")]
         if (trials != list(range(1, 11))
                 or not any(line.startswith("outages=10 worst_us=") for line in lines)):

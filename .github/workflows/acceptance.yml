@@ -61,6 +61,10 @@ jobs:
         if: runner.os == 'Windows'
         env:
           QT_QPA_PLATFORM: offscreen
+          # Keep the isolated, disk-backed SQLite probes on the job's work volume.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
         run: python tools/accept_release.py "$env:GROUP" "$env:RUNNER_TEMP/evidence"
       - name: Save observations including failed checks
         if: ${{ !cancelled() }}

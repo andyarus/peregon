@@ -13,7 +13,8 @@ namespace measure {
 using Clock = std::chrono::steady_clock;
 using Time = Clock::time_point;
 enum class Mode { baseline, load, dynamic, history, outage };
-inline constexpr unsigned outageFrames = 28;
+// Keep sending at 10 Hz after recovery through at least second six.
+inline constexpr unsigned outageFrames = 32;
 inline constexpr int lostImage = -2;
 
 struct Sent {

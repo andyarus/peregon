@@ -29,6 +29,9 @@ namespace {
 using namespace measure;
 using namespace std::chrono_literals;
 
+constexpr auto outageDuration = 7s;
+constexpr int outageRequests = int(outageDuration / 50ms);
+
 void require(bool ok, const char *message)
 {
     if (!ok)
@@ -76,7 +79,7 @@ struct Transitions {
 Transitions checkHttp(const Trace &trace, const std::vector<Reply> &replies, Mode mode)
 {
     const bool outage = mode == Mode::outage;
-    require(replies.size() == (outage ? 120 : 1200), "Missing status request");
+    require(replies.size() == (outage ? outageRequests : 1200), "Missing status request");
     Transitions http;
     int previous = 0;
     int overlaps = 0;
@@ -152,11 +155,20 @@ Transitions checkHttp(const Trace &trace, const std::vector<Reply> &replies, Mod
     }
     require(publications == trace.published.size(), "Different HTTP and panel publication count");
     require(overlaps > 0, "No complete HTTP exchange during the transaction");
-    if (outage)
-        require(replies.front().started < trace.blocked && replies.back().started >= trace.released
-                && http.lost != Time{} && http.lost < trace.accepted[5]
-                && trace.accepted[5] <= http.restored && http.restored < trace.released,
-                "HTTP did not cover loss and recovery during the delay");
+    if (outage) {
+        const auto stamp = [](Time at) { return at == Time{} ? -1LL : micros(at, Time{}); };
+        std::printf("coverage,first_us=%lld,insert_us=%lld,lost_us=%lld,frame5_us=%lld,"
+                    "restored_us=%lld,release_us=%lld,last_us=%lld\n",
+                    stamp(replies.front().started), stamp(trace.blocked), stamp(http.lost),
+                    stamp(trace.accepted[5]), stamp(http.restored), stamp(trace.released),
+                    stamp(replies.back().started));
+        require(replies.front().started < trace.blocked && replies.back().started >= trace.released,
+                "HTTP requests did not span the delayed transaction");
+        require(http.lost != Time{} && trace.blocked <= http.lost && http.lost < trace.accepted[5],
+                "No HTTP loss between insertion and frame 5");
+        require(trace.accepted[5] <= http.restored && http.restored < trace.released,
+                "No HTTP recovery between frame 5 and release");
+    }
     Clock::duration latest{};
     for (const auto &reply : replies)
         latest = std::max(latest, reply.writeOffset);
@@ -994,9 +1006,15 @@ Clock::duration runOutage(const DisplaySamples &samples, unsigned number, bool l
     auto sender = std::async(std::launch::async, sendOutage, run.port(), begin, std::ref(trial));
     std::future<std::vector<Reply>> client;
     if (load)
-        client = std::async(std::launch::async, pollStatus, run.httpPort(), begin, 120);
-    while (Clock::now() < begin + 6s)
+        client = std::async(std::launch::async, pollStatus, run.httpPort(), begin, outageRequests);
+    // The first two commits happen before the five-second hold. Leave room for
+    // them while keeping the panel and both ends of the measurement live.
+    while (Clock::now() < begin + outageDuration)
         QTest::qWait(2);
+    while (sender.wait_for(0s) != std::future_status::ready) {
+        require(Clock::now() < begin + outageDuration + 2s, "UDP series did not finish");
+        QTest::qWait(2);
+    }
     waitForLastResponse(client);
     stopPanel(run);
     const auto sent = sender.get();
@@ -1021,7 +1039,7 @@ Clock::duration runOutage(const DisplaySamples &samples, unsigned number, bool l
                 "enqueued_restore_us=%lld,sequence=3,insert_us=%lld,release_us=%lld,commit_us=%lld,"
                 "confirmed_us=%lld,rows=5\n",
                 number, stamp(trial.confirmed[1].at), stamp(trace.accepted[4]), stamp(trace.controlConfirmed),
-                stamp(sent[4].started), stamp(screen.lost), stamp(screen.restored), load ? 120 : 0,
+                stamp(sent[4].started), stamp(screen.lost), stamp(screen.restored), load ? outageRequests : 0,
                 micros(screen.lost, trace.accepted[4]), stamp(http.lost),
                 stamp(http.restored), stamp(trial.queued[3].at), stamp(trial.queued[4].at),
                 stamp(trace.blocked), stamp(trace.released), stamp(trial.thirdCommit),

@@ -53,13 +53,24 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check("history", minute)
         outages = "".join(f"outage,{i},0\n" for i in range(1, 11)) + "outages=10 worst_us=1500000"
-        outage_http = "http,requests=120,slot_us=50000,latest_write_us=1234\n"
+        def span(start):
+            return ("http,requests=140,slot_us=50000,latest_write_us=1234\n"
+                    f"coverage,first_us={start + 100},insert_us={start + 1100000},lost_us={start + 2720000},"
+                    f"frame5_us={start + 4200000},restored_us={start + 4250000},"
+                    f"release_us={start + 6100000},last_us={start + 6950000}\n")
+
+        series = "".join(span(n * 8_000_000) for n in range(10))
         with self.assertRaises(ValueError):
-            self.check("outages-load", outage_http * 9 + outages)
-        outages = outage_http * 10 + outages
+            self.check("outages-load", series[len(span(0)):] + outages)
+        outages = series + outages
         self.check("outages-load", outages)
-        with self.assertRaises(ValueError):
-            self.check("outages-load", outages.replace("outage,1,", "outage,2,"))
+        for bad in (outages.replace("outage,1,", "outage,2,"), outages.replace("140,", "120,", 1),
+                    outages.replace("6950000", "6099999", 1), outages.replace("4250000", "6100000", 1),
+                    outages.replace("2720000", "4200000", 1), outages.replace("1100000", "1100001", 1),
+                    outages.replace("coverage,", "missing,", 1), outages.replace(span(8_000_000), span(0)),
+                    outages.replace("6950000", "6899999", 1), outages.replace("6950000", "7000101", 1)):
+            with self.assertRaises(ValueError):
+                self.check("outages-load", bad)
 
     def test_dynamic_shutdown(self):
         minute = "".join(f"frame,{i},0,0,0\n" for i in range(101, 701))

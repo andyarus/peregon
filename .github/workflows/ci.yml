@@ -22,6 +22,12 @@ on:
   push:
     branches: [trunk]
   workflow_dispatch:
+    inputs:
+      record_demo:
+        description: Record the 60-second Linux demo after testing
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -250,6 +256,7 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
           cmake --build build --parallel 2
           python3 -m unittest discover -s tests -p 'test_ctest.py'
+          python3 -m unittest discover -s tests -p 'test_demo.py'
           python3 tools/run_tests.py build --config Debug --fast
 
   full:
@@ -317,3 +324,31 @@ jobs:
         if: needs.fast.outputs.project == 'false'
         shell: bash
         run: echo 'No CMake project yet. Toolchain only. Build and tests skipped.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record requested demo in a separate Release build
+        id: demo
+        if: >-
+          runner.os == 'Linux' && needs.fast.outputs.project == 'true' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.record_demo) ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            startsWith(github.event.pull_request.title, '[demo] ')))
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth python3-xlib ffmpeg \
+            libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-keysyms1 \
+            libxcb-image0 libxcb-render-util0
+          /usr/bin/python3 tools/record_demo.py "$RUNNER_TEMP/demo"
+
+      - name: Save verified demo and logs
+        if: steps.demo.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: peregon-demo-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/demo/demo.mp4
+            ${{ runner.temp }}/demo/demo.json
+            ${{ runner.temp }}/demo/simulator.jsonl
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

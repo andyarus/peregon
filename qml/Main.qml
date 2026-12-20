@@ -206,21 +206,23 @@ Rectangle {
             const row = at(mouse.x, mouse.y)
             pressedKey = row ? row.key : ""
             generation = window.viewGeneration
-            startY = mouse.y
-            lastY = mouse.y
+            // The journal itself can move when the layout changes mid-press.
+            startY = mapToItem(window, mouse.x, mouse.y).y
+            lastY = startY
             dragged = false
         }
         onCanceled: pressedKey = ""
         onPositionChanged: mouse => {
             if (!pressed || overview || generation !== window.viewGeneration) return
-            if (!dragged && Math.abs(startY - mouse.y) <= 4) return
+            const pointerY = mapToItem(window, mouse.x, mouse.y).y
+            if (!dragged && Math.abs(startY - pointerY) <= 4) return
             // Only a scroll by this gesture cancels a same-key release.
-            const next = window.limitScroll(window.offset + lastY - mouse.y)
+            const next = window.limitScroll(window.offset + (lastY - pointerY))
             if (next !== window.offset) {
                 dragged = true
                 window.offset = next
             }
-            lastY = mouse.y
+            lastY = pointerY
         }
         onReleased: mouse => {
             const row = at(mouse.x, mouse.y)

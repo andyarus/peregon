@@ -374,6 +374,24 @@ bool journalGestures(QQuickView &view)
     QTest::mouseClick(&view, Qt::LeftButton, Qt::NoModifier, other);
     if (!checkText(view, "cardKey", otherKey))
         return false;
+    // The journal moves down 18 px while the pointer stays over the first
+    // visible row. A horizontal movement in window coordinates cannot scroll it.
+    const auto held = point("listGesture", 32);
+    QTest::mousePress(&view, Qt::LeftButton, Qt::NoModifier, held);
+    view.resize(1280, 765);
+    if (!show() || point("listGesture", 14) != held)
+        return false;
+    const auto moved = held + QPoint(1, 0);
+    QTest::mouseMove(&view, moved);
+    QTest::mouseRelease(&view, Qt::LeftButton, Qt::NoModifier, moved);
+    if (root->property("offset").toInt() != 52 || !checkText(view, "cardKey", lineKey))
+        return false;
+    view.resize(1280, 720);
+    if (!show() || point("listGesture", 14) != line)
+        return false;
+    QTest::mouseClick(&view, Qt::LeftButton, Qt::NoModifier, other);
+    if (!checkText(view, "cardKey", otherKey))
+        return false;
     root->setProperty("offset", 520.0);
     const auto drag = point("listGesture", 75);
     QTest::mousePress(&view, Qt::LeftButton, Qt::NoModifier, drag);

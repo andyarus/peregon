@@ -75,7 +75,7 @@ QQuickItem *findVisible(QQuickItem *root, const QString &name, const QString &la
 QString alarmText(Alarm alarm, const QString &title)
 {
     return (alarm == inactive ? QStringLiteral("✓  ") : QStringLiteral("!  ")) + title
-        + (alarm == unconfirmed ? QStringLiteral(" · не подтверждено") : QString{});
+        + (alarm == unconfirmed ? QStringLiteral(" · Данные устарели") : QString{});
 }
 
 // Only the instrument and alarm area in the 1280 x 720 bench geometry.

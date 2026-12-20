@@ -264,14 +264,20 @@ bool journalGestures(QQuickView &view)
     QTest::mouseRelease(&view, Qt::LeftButton, Qt::NoModifier, tile);
     if (root->property("diagnostics").toBool() || item("card")->isVisible())
         return false;
-    QTest::mouseClick(&view, Qt::LeftButton, Qt::NoModifier, tile);
+    // The overview does not scroll. Movement within one tile still selects it.
+    QTest::mousePress(&view, Qt::LeftButton, Qt::NoModifier, tile);
+    QTest::mouseMove(&view, tile + QPoint(5, 8));
+    QTest::mouseRelease(&view, Qt::LeftButton, Qt::NoModifier, tile + QPoint(5, 8));
     if (!show() || !root->property("diagnostics").toBool()
         || !checkText(view, "cardTitle", QStringLiteral("Двери открыты в движении"))
         || !read("cardBody").contains(QStringLiteral("Скорость 42,2 км/ч")))
         return false;
     const auto second = point("listGesture", 65);
-    QTest::mouseClick(&view, Qt::LeftButton, Qt::NoModifier, second);
-    if (!checkText(view, "cardKey", key))
+    // Both rows fit. Moving vertically over the same row cannot scroll this list.
+    QTest::mousePress(&view, Qt::LeftButton, Qt::NoModifier, second);
+    QTest::mouseMove(&view, second + QPoint(0, 7));
+    QTest::mouseRelease(&view, Qt::LeftButton, Qt::NoModifier, second + QPoint(0, 7));
+    if (root->property("offset").toInt() != 0 || !checkText(view, "cardKey", key))
         return false;
     const auto body = read("cardBody");
     if (!body.contains(QStringLiteral("Скорость 42,1 км/ч"))
@@ -345,11 +351,25 @@ bool journalGestures(QQuickView &view)
     if (!checkText(view, "cardKey", otherKey) || !item("row1") || !item("row1")->property("selected").toBool())
         return false;
 
-    // Dragging across a row, even back to the initial point, cancels the press.
+    // Horizontal movement cannot scroll the journal. The first visible row
+    // is at model index one after the insertion above.
+    const auto lineKey = eventCard(trip.journal()[1]).value(QStringLiteral("key")).toString();
     QTest::mousePress(&view, Qt::LeftButton, Qt::NoModifier, line);
     QTest::mouseMove(&view, line + QPoint(30, 0));
     QTest::mouseMove(&view, line);
     QTest::mouseRelease(&view, Qt::LeftButton, Qt::NoModifier, line);
+    if (lineKey == otherKey || !checkText(view, "cardKey", lineKey))
+        return false;
+    // A real scroll cancels selection even if the pointer and row return.
+    QTest::mousePress(&view, Qt::LeftButton, Qt::NoModifier, other);
+    QTest::mouseMove(&view, other - QPoint(0, 9));
+    if (root->property("offset").toInt() != 61)
+        return false;
+    QTest::mouseMove(&view, other);
+    QTest::mouseRelease(&view, Qt::LeftButton, Qt::NoModifier, other);
+    if (root->property("offset").toInt() != 52 || !checkText(view, "cardKey", lineKey))
+        return false;
+    QTest::mouseClick(&view, Qt::LeftButton, Qt::NoModifier, other);
     if (!checkText(view, "cardKey", otherKey))
         return false;
     root->setProperty("offset", 520.0);
@@ -536,7 +556,7 @@ int main(int argc, char *argv[])
     view.rootObject()->setProperty("diagnostics", false);
     QCoreApplication::processEvents();
     if (!checkText(view, "doorsAlarm",
-                   QStringLiteral("!  Двери открыты в движении · не подтверждено")))
+                   QStringLiteral("!  Двери открыты в движении · Данные устарели")))
         return 1;
 
     peregon::InputStats fault{};

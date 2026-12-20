@@ -260,9 +260,19 @@ int main(int argc, char **argv)
         CHECK(view.text("voltage") == (live ? "5000  В" : "—  В"));
         CHECK(view.text("distance") == (live ? "65535  м" : "—  м"));
         CHECK(view.text("frame") == (live || lost ? "4294967295" : "—"));
+        const auto alarmRect = [&](const char *key) {
+            auto *label = view.visible(QString::fromLatin1(key));
+            return label->mapRectToScene(label->boundingRect());
+        };
+        const auto doorsRect = alarmRect("doorsAlarm");
+        const auto speedRect = alarmRect("speedAlarm");
+        if (size.width() == 1024)
+            CHECK(doorsRect.bottom() <= speedRect.top());
+        else
+            CHECK(doorsRect.right() <= speedRect.left());
         for (const auto name : {"doorsAlarm", "speedAlarm"}) {
             CHECK(view.text(name).startsWith(live || lost ? "!" : "✓"));
-            CHECK(view.text(name).endsWith("не подтверждено") == lost);
+            CHECK(view.text(name).endsWith("Данные устарели") == lost);
         }
         if (!udp) {
             CHECK(view.text("sourceStatus").endsWith(error));
@@ -283,19 +293,30 @@ int main(int argc, char **argv)
         source.storage.unsaved = live || lost;
         source.storage.warning = live || lost ? "Не сохранено событий · 1" : "История SQLite недоступна";
         source.storage.sqliteStatus = (live || lost ? "Ошибка записи · " : "Ошибка открытия · ") + error;
-        update_panel(view, model.snapshot(), {}, source, model.journal());
-        for (bool away : {true, false}) {
-            view.click("screenButton"); view.click("themeButton");
-            CHECK(view.flag("diagnostics") == (diagnostics != away) && view.flag("dayTheme") == (day != away));
-            view.render(size);
-            if (view.flag("diagnostics")) {
-                CHECK(view.text("serviceSQLite") == "SQLite: " + source.storage.sqliteStatus);
-                CHECK(view.text("serviceHTTP") == "HTTP: " + source.httpStatus);
-                view.scroll("serviceSQLite");
-                if (http) view.scroll("serviceHTTP");
+        const auto checkErrors = [&] {
+            update_panel(view, model.snapshot(), {}, source, model.journal());
+            for (bool away : {true, false}) {
+                view.click("screenButton"); view.click("themeButton");
+                CHECK(view.flag("diagnostics") == (diagnostics != away) && view.flag("dayTheme") == (day != away));
+                view.render(size);
+                CHECK(alarmRect("status").bottom() <= alarmRect("doorsAlarm").top());
+                CHECK(alarmRect("speedAlarm").bottom() <= alarmRect("storageWarning").top());
+                CHECK(view.text("storageWarning") == source.storage.warning + (http ? " · Ошибка HTTP" : ""));
+                if (view.flag("diagnostics")) {
+                    CHECK(view.text("serviceSQLite") == "SQLite: " + source.storage.sqliteStatus);
+                    CHECK(view.text("serviceHTTP") == "HTTP: " + source.httpStatus);
+                    view.scroll("serviceSQLite");
+                    if (http) view.scroll("serviceHTTP");
+                }
             }
+        };
+        checkErrors();
+        if (lost && http) {
+            source.storage.history["available"] = false;
+            source.storage.warning = "История SQLite недоступна · Не сохранено событий · 1";
+            source.storage.sqliteStatus = "Ошибка открытия · " + error;
+            checkErrors();
         }
-        CHECK(view.text("storageWarning") == source.storage.warning + (http ? " · Ошибка HTTP" : ""));
         ++count;
     }
     CHECK(count == 96);

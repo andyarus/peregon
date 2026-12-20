@@ -97,12 +97,15 @@ def screen_state(window):
 
     speed = pixels(160, 137, 320, 90)
     return dict(speed=hashlib.sha256(speed).hexdigest(),
-                speed_chip=pixels(920, 465, 1, 1)[:3].hex(),
-                doors_chip=pixels(1830, 465, 1, 1)[:3].hex())
+                doors_chip=pixels(920, 465, 1, 1)[:3].hex(),
+                speed_chip=pixels(1830, 465, 1, 1)[:3].hex())
 
 
-def appearance(body):
-    return body["connection"], body["alarms"]
+def appearance(name, body):
+    # Trip needs one snapshot per phase, even as the speed changes every tick.
+    moving = (name == "trip" and body["connection"] == "live"
+              and body["readings"]["speed_tenths_kmh"] > 0)
+    return body["connection"], body["alarms"], moving
 
 
 def check_panel(name, plan, steps, session, samples, *, offscreen=False):
@@ -112,6 +115,7 @@ def check_panel(name, plan, steps, session, samples, *, offscreen=False):
     require(samples[-1]["ns"] >= origin + len(plan) * INTERVAL_NS, "Short observation")
     require(offscreen or "screen" in samples[0], "Missing initial screen")
     blank = None if offscreen else samples[0]["screen"]["speed"]
+    zero = None
     shown = False
     revision = index = -1
     current = previous = None
@@ -128,7 +132,7 @@ def check_panel(name, plan, steps, session, samples, *, offscreen=False):
             index += 1
             require(index < len(states), where)
             state, start, last = states[index]
-            if not offscreen and index and appearance(state) != appearance(states[index - 1][0]):
+            if not offscreen and index and appearance(name, state) != appearance(name, states[index - 1][0]):
                 require(shown, f"Missing screen before {where}")
                 shown = False
             current = key
@@ -148,6 +152,12 @@ def check_panel(name, plan, steps, session, samples, *, offscreen=False):
         if "screen" in sample:
             screen = sample["screen"]
             require((screen["speed"] != blank) == (state["connection"] == "live"), where)
+            if name == "trip" and state["connection"] == "live":
+                require(isinstance(screen["speed"], str) and screen["speed"], where)
+                if zero is None:
+                    zero = screen["speed"]
+                moving = state["readings"]["speed_tenths_kmh"] > 0
+                require((screen["speed"] != zero) == moving, f"Trip speed pixels: {where}")
             for alarm, value in state["alarms"].items():
                 compare(screen[alarm + "_chip"], "21394a" if value == "active" else "3a2a19", where)
             shown = True
@@ -174,17 +184,18 @@ def check_events(name, plan, session, rows):
     return run
 
 
-def observe(window, port, sender, duration, initial, log):
+def observe(name, window, port, sender, duration, initial, log):
     deadline = time.monotonic() + duration + 5
     samples = [initial]
-    key, changed, captured = appearance(initial["status"]), 0, True
+    key, changed, captured = appearance(name, initial["status"]), 0, True
     while True:
         done = sender.poll() is not None
         body = status(port)
         ns = time.monotonic_ns()
         sample = dict(ns=ns, status=body)
-        if key != appearance(body):
-            key, changed, captured = appearance(body), ns, False
+        view = appearance(name, body)
+        if key != view:
+            key, changed, captured = view, ns, False
         if window is not None and not captured and ns - changed >= 50_000_000:
             sample["screen"] = screen_state(window)
             captured = True
@@ -192,7 +203,10 @@ def observe(window, port, sender, duration, initial, log):
         print(json.dumps(sample), file=log)
         if done:
             require(sender.returncode == 0, "Simulator failed")
-            return samples
+            # The only final zero is frame 59. A late REST update can leave
+            # less than 50 ms until sender exit. Keep the same deadline.
+            if name != "trip" or (body["frame"] == 59 and (window is None or captured)):
+                return samples
         require(time.monotonic() < deadline, "Simulator timed out")
         # The server closes each connection. Bound offscreen TCP use to
         # at most 50 requests/s while sampling every 100 ms state.
@@ -244,7 +258,7 @@ def run(screen, binary, work, name, session, udp, http):
             print(json.dumps(initial), file=observations)
             with process(sys.executable, SIMULATOR, "--scenario", name, "--session", str(session),
                          "--port", str(udp), stdout=output) as sender:
-                samples = observe(window, http, sender, len(plan) / 10, initial, observations)
+                samples = observe(name, window, http, sender, len(plan) / 10, initial, observations)
     connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
     try:
         rows = connection.execute(

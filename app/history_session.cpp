@@ -62,7 +62,9 @@ void HistorySession::lost()
             causes << writeError_;
         status_.sqliteStatus = causes.join(QStringLiteral(" · "));
     }
-    status_.warning = QStringLiteral("Не сохранено событий · %1").arg(status_.unsaved);
+    status_.warning = available_ ? QStringLiteral("Не сохранено событий · %1").arg(status_.unsaved)
+                                 : QStringLiteral("История SQLite недоступна · Не сохранено событий · %1")
+                                       .arg(status_.unsaved);
 }
 
 void HistorySession::record(const peregon::Event &event)

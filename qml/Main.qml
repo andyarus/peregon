@@ -173,7 +173,6 @@ Rectangle {
         required property bool overview
         property string pressedKey: ""
         property int generation
-        property real startX
         property real startY
         property real lastY
         property bool dragged
@@ -207,20 +206,21 @@ Rectangle {
             const row = at(mouse.x, mouse.y)
             pressedKey = row ? row.key : ""
             generation = window.viewGeneration
-            startX = mouse.x
             startY = mouse.y
             lastY = mouse.y
             dragged = false
         }
         onCanceled: pressedKey = ""
         onPositionChanged: mouse => {
-            if (!pressed || generation !== window.viewGeneration) return
-            if (Math.abs(startY - mouse.y) > 4 || Math.abs(startX - mouse.x) > 4)
+            if (!pressed || overview || generation !== window.viewGeneration) return
+            if (!dragged && Math.abs(startY - mouse.y) <= 4) return
+            // Only a scroll by this gesture cancels a same-key release.
+            const next = window.limitScroll(window.offset + lastY - mouse.y)
+            if (next !== window.offset) {
                 dragged = true
-            if (dragged && !overview) {
-                window.offset = window.limitScroll(window.offset + lastY - mouse.y)
-                lastY = mouse.y
+                window.offset = next
             }
+            lastY = mouse.y
         }
         onReleased: mouse => {
             const row = at(mouse.x, mouse.y)
@@ -299,18 +299,19 @@ Rectangle {
         required property bool active
         required property bool confirmed
         required property string title
-        height: 44
-        radius: 7
+        height: commonAlarms.compact ? 21 : 44
+        radius: commonAlarms.compact ? 4 : 7
         color: active ? (window.dayTheme ? "#fff2d9" : "#4a3921") : window.cardColor
         border.color: active ? window.warningColor : window.lineColor
         Label {
             objectName: alarm.key
             anchors.fill: parent
-            anchors.margins: 10
+            anchors.leftMargin: 10
+            anchors.rightMargin: 10
             text: (alarm.active ? "!  " : "✓  ") + alarm.title
-                  + (alarm.active && !alarm.confirmed ? " · не подтверждено" : "")
+                  + (alarm.active && !alarm.confirmed ? " · Данные устарели" : "")
             color: alarm.active ? window.warningColor : window.mutedColor
-            font.pixelSize: 16
+            font.pixelSize: commonAlarms.compact ? 14 : 16
             verticalAlignment: Text.AlignVCenter
         }
     }
@@ -345,20 +346,6 @@ Rectangle {
             label: window.dayTheme ? "Ночная тема" : "Дневная тема"
             onActivated: window.dayTheme = !window.dayTheme
         }
-    }
-
-    Label {
-        objectName: "storageWarning"
-        x: brand.x + brand.width + 18
-        width: settings.x - x - 18
-        height: 75
-        visible: !window.shuttingDown && text.length > 0
-        text: [window.snapshot.storageWarning || "", window.snapshot.httpFailed
-               ? "Ошибка HTTP" : ""].filter(value => value.length > 0).join(" · ")
-        color: window.warningColor
-        font.pixelSize: 15
-        wrapMode: Text.Wrap
-        verticalAlignment: Text.AlignVCenter
     }
 
     Rectangle {
@@ -486,17 +473,46 @@ Rectangle {
         width: parent.width - window.margin * 2
         height: parent.height - y - 18
 
-        Row {
+        Item {
             id: commonAlarms
+            readonly property bool compact: window.width < 1100
             width: parent.width
-            spacing: 12
-            AlarmChip { key: "speedAlarm"; width: (parent.width - 12) / 2; active: window.snapshot.speedAlarm; confirmed: window.effectiveLive && window.snapshot.speedConfirmed; title: "Превышение скорости" }
-            AlarmChip { key: "doorsAlarm"; width: (parent.width - 12) / 2; active: window.snapshot.doorsAlarm; confirmed: window.effectiveLive && window.snapshot.doorsConfirmed; title: "Двери открыты в движении" }
+            height: 44
+            AlarmChip {
+                id: doorsChip
+                key: "doorsAlarm"
+                width: commonAlarms.compact ? parent.width : (parent.width - 12) / 2
+                active: window.snapshot.doorsAlarm
+                confirmed: window.effectiveLive && window.snapshot.doorsConfirmed
+                title: "Двери открыты в движении"
+            }
+            AlarmChip {
+                key: "speedAlarm"
+                x: commonAlarms.compact ? 0 : doorsChip.width + 12
+                y: commonAlarms.compact ? doorsChip.height + 2 : 0
+                width: doorsChip.width
+                active: window.snapshot.speedAlarm
+                confirmed: window.effectiveLive && window.snapshot.speedConfirmed
+                title: "Превышение скорости"
+            }
+        }
+        Label {
+            id: serviceWarning
+            objectName: "storageWarning"
+            x: sourcePane.width + 12
+            y: sourcePane.y
+            width: Math.max(0, parent.width - x)
+            visible: text.length > 0
+            text: [window.snapshot.storageWarning || "", window.snapshot.httpFailed
+                   ? "Ошибка HTTP" : ""].filter(value => value.length > 0).join(" · ")
+            color: window.warningColor
+            font.pixelSize: 15
+            wrapMode: Text.Wrap
         }
         ScrollPane {
             id: sourcePane
-            y: 49
-            width: parent.width
+            y: commonAlarms.height + 5
+            width: serviceWarning.visible ? Math.floor(parent.width * 0.36) : parent.width
             extent: sourceStatus.height
             height: window.history ? Math.min(36, extent) : extent
             Label {
@@ -514,9 +530,11 @@ Rectangle {
             }
         }
 
+        readonly property real detailsTop: sourcePane.y
+            + Math.max(sourcePane.height, serviceWarning.visible ? serviceWarning.height : 0) + 5
         Item {
             x: 0
-            y: sourcePane.y + sourcePane.height + 5
+            y: lower.detailsTop
             width: parent.width
             height: parent.height - y
             visible: !window.diagnostics
@@ -565,7 +583,7 @@ Rectangle {
         }
         Item {
             id: details
-            y: sourcePane.y + sourcePane.height + 5
+            y: lower.detailsTop
             width: parent.width
             height: parent.height - y
             visible: window.diagnostics

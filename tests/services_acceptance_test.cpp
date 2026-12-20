@@ -268,7 +268,7 @@ struct Fixture {
             const auto state = expected.value("alarms").toObject().value(key).toString();
             const auto label = text(QString::fromLatin1(key) + "Alarm");
             CHECK(label.startsWith(state == "inactive" ? "✓" : "!"));
-            CHECK(label.endsWith("не подтверждено") == (state == "unconfirmed"));
+            CHECK(label.endsWith("Данные устарели") == (state == "unconfirmed"));
         }
         CHECK(text("status") == (connection == "live" ? "На связи" : connection == "lost"
             ? "Нет связи" : connection == "input_error" ? "Ошибка приёма" : "Ожидание данных"));

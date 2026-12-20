@@ -1,5 +1,6 @@
 """Offline negative controls for T-10 evidence. No Qt, display or network needed."""
 
+from io import StringIO
 from pathlib import Path
 import sys
 import unittest
@@ -7,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 from simulator import peregon_simulator as sim
 from tools.accept_scenarios import (EVENTS, check_events, check_panel, check_sender,
-                                    expected_steps, panel_window_or_offscreen, REJECTIONS)
+                                    expected_steps, observe, panel_window_or_offscreen, REJECTIONS)
 
 
 def example(name, session=7):
@@ -66,7 +67,8 @@ def example(name, session=7):
                     alarms=dict(speed="active" if speed else "inactive", doors="active" if doors else "inactive"),
                     sqlite="ready", input_fault=False, discarded_after_pause=0, source_errors=0,
                     discarded_after_error=0, unsaved_events=0)
-        screen = dict(speed="digits" if readings else "dash", speed_chip="21394a" if speed else "3a2a19",
+        pixels = str(last["speed_tenths"]) if readings else "dash"
+        screen = dict(speed=pixels, speed_chip="21394a" if speed else "3a2a19",
                       doors_chip="21394a" if doors else "3a2a19")
         samples.append(dict(ns=ns, status=body, screen=screen))
     return steps, samples, rows
@@ -90,6 +92,49 @@ class AcceptanceTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         check_panel(name, plan, steps, session, samples)
                 self.assertEqual(*sequences)
+
+    def test_trip_requires_motion_and_return_on_screen(self):
+        steps, samples, _ = example("trip")
+        plan = expected_steps("trip")
+        # One image per phase, including the initial dash.
+        for i, sample in enumerate(samples):
+            if i not in (0, 4, 26, 60):
+                sample.pop("screen")
+        check_panel("trip", plan, steps, 7, samples)
+        for i in (4, 26, 60):
+            with self.subTest(missing=i):
+                screen = samples[i].pop("screen")
+                with self.assertRaises(ValueError):
+                    check_panel("trip", plan, steps, 7, samples)
+                samples[i]["screen"] = screen
+        for i, other in ((26, 4), (60, 26)):
+            frozen = samples[other]["screen"]["speed"]
+            with self.subTest(frozen=i), patch.dict(samples[i]["screen"], speed=frozen):
+                with self.assertRaisesRegex(ValueError, "Trip speed pixels"):
+                    check_panel("trip", plan, steps, 7, samples)
+
+    def test_trip_captures_once_per_phase_even_if_last_rest_update_is_late(self):
+        steps, samples, _ = example("trip")
+        # The last send may still be awaiting reception when the process exits.
+        origin = steps[0]["scheduled_ns"]
+        steps[-1].update(started_ns=origin + 5_990_000_000, finished_ns=origin + 5_991_000_000)
+        check_sender(expected_steps("trip"), steps, 7)
+        samples[-2] = dict(ns=origin + 6_005_000_000,
+                           status=dict(samples[-3]["status"], revision=60, age_ms=205))
+        samples[-1]["status"].update(age_ms=30)
+        samples.append(dict(ns=origin + 6_080_000_000,
+                            status=dict(samples[-1]["status"], revision=62, age_ms=90)))
+        sender = MagicMock(returncode=0)
+        sender.poll.side_effect = [None] * 59 + [0, 0, 0]
+        with patch("tools.accept_scenarios.time") as clock, patch("tools.accept_scenarios.status") as status, \
+                patch("tools.accept_scenarios.screen_state") as capture:
+            status.side_effect = [s["status"] for s in samples[1:]]
+            clock.monotonic.return_value = 1
+            clock.monotonic_ns.side_effect = [s["ns"] for s in samples[1:]]
+            capture.side_effect = [samples[i]["screen"] for i in (2, 12, 61)]
+            result = observe("trip", object(), 4011, sender, 6, samples[0], StringIO())
+        self.assertEqual([s["status"]["frame"] for s in result if "screen" in s], [None, 1, 11, 59])
+        check_panel("trip", expected_steps("trip"), steps, 7, result)
 
     def test_offscreen_waits_for_commits_before_stop(self):
         ports = MagicMock()

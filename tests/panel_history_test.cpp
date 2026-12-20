@@ -725,10 +725,11 @@ void unavailable(const QString &directory)
     CHECK(text(run, "storageWarning").contains(QStringLiteral("недоступна")));
     for (unsigned n = 0; n < 3; ++n)
         sendFrame(run, n);
+    CHECK(text(run, "storageWarning") == QStringLiteral("История SQLite недоступна · Не сохранено событий · 3"));
     press(run, "screenButton");
     CHECK(item(run, "historySource") && !item(run, "historySource")->isEnabled());
     CHECK(text(run, "diagnosticEvent0").startsWith(QStringLiteral("#3 ")));
-    CHECK(text(run, "storageWarning").endsWith(QStringLiteral("3")));
+    CHECK(text(run, "storageWarning") == QStringLiteral("История SQLite недоступна · Не сохранено событий · 3"));
     run.window().close();
     run.window().close(); // A second request before the final buffer is shown cannot acknowledge it.
     CHECK(run.window().isVisible());

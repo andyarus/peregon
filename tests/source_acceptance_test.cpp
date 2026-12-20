@@ -621,8 +621,8 @@ void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
     text(window, "status", QStringLiteral("Нет связи"));
     text(window, "speed", QStringLiteral("—"));
     text(window, "doors", QStringLiteral("—"));
-    text(window, "speedAlarm", QStringLiteral("!  Превышение скорости · не подтверждено"));
-    text(window, "doorsAlarm", QStringLiteral("!  Двери открыты в движении · не подтверждено"));
+    text(window, "speedAlarm", QStringLiteral("!  Превышение скорости · Данные устарели"));
+    text(window, "doorsAlarm", QStringLiteral("!  Двери открыты в движении · Данные устарели"));
     lossCard(window);
 
     at = 1501ms;

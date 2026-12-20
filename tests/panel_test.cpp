@@ -1,4 +1,5 @@
 #include "presentation.hpp"
+#include "source_fixture.hpp"
 
 #include <QEvent>
 #include <QMouseEvent>
@@ -18,6 +19,7 @@
 #include <array>
 #include <chrono>
 #include <functional>
+#include <optional>
 
 namespace {
 
@@ -447,10 +449,240 @@ bool pendingEviction(bool flushBeforeRelease)
 
 } // namespace
 
+// A private, synchronous pause in the real transfer path. Normal window events
+// never supply a callback. Only the test can also queue a late recheck.
+struct PresentationTrial {
+    enum class Hold { beforeDraw, afterPaint, supersede, close };
+
+    static void run(bool diagnostics, Hold hold, std::chrono::milliseconds release)
+    {
+        using namespace peregon;
+        using namespace std::chrono_literals;
+        const auto start = InputTime{};
+        auto now = start;
+        TripModel model(1, RunId{1});
+        PanelSourceStatus source{true, 45454, {}};
+        unsigned checks = 0, publications = 0;
+        std::uint64_t shown = 0;
+        QImage last;
+        bool zeroAllowed = false;
+        std::function<void()> recheck;
+        Presentation window([&] { recheck(); }, [&] { return now; });
+        auto &view = window.scene();
+        const auto publish = [&] {
+            ++source.revision;
+            window.publish(model, {}, source);
+        };
+        recheck = [&] {
+            ++checks;
+            const auto before = model.snapshot();
+            model.advance(now);
+            if (model.snapshot() != before)
+                publish();
+        };
+        window.presentedState = [&](const TripSnapshot &state, const InputStats &,
+                                    const PanelSourceStatus &published) {
+            CHECK(published.revision == publications && state == model.snapshot());
+            ++publications;
+        };
+        CHECK(window.start(model, source));
+        window.show();
+        CHECK(QTest::qWaitForWindowExposed(&window));
+        // Use a separate, deliberately populated view. Compare just the status
+        // and speed so a new revision, age, theme or card cannot mask stale digits.
+        const auto dial = [](const QImage &image) {
+            CHECK(!image.isNull());
+            const auto scale = image.devicePixelRatio();
+            return image.copy(0, qRound(90 * scale), qRound(370 * scale), qRound(136 * scale))
+                .convertToFormat(QImage::Format_RGB32)
+                .convertToFormat(QImage::Format_Mono, Qt::ThresholdDither);
+        };
+        QQuickView reference;
+        TripSnapshot expected{.session = 1};
+        CHECK(load_panel(reference, expected, {}, source));
+        reference.resize(window.size());
+        reference.create();
+        reference.rootObject()->setSize(window.size());
+        const auto sample = [&](std::optional<std::uint16_t> value, bool day, const QString &label) {
+            expected.connection = value ? Connection::live : Connection::lost;
+            expected.speed_tenths_kmh = value;
+            update_panel(reference, expected, {}, source);
+            CHECK(reference.rootObject()->setProperty("dayTheme", day));
+            CHECK(checkText(reference, "speed", label));
+            CHECK(checkText(reference, "status", value ? QStringLiteral("На связи")
+                                                       : QStringLiteral("Нет связи")));
+            return dial(reference.grabWindow());
+        };
+        const auto first = sample(420, false, QStringLiteral("42,0"));
+        const auto zero = sample(0, false, QStringLiteral("0,0"));
+        const bool day = release == 1599ms;
+        const auto lost = sample(std::nullopt, day, QStringLiteral("—"));
+        const auto restored = sample(430, day, QStringLiteral("43,0"));
+        CHECK(first != zero && lost != zero && restored != lost && restored != zero);
+        window.transferred = [&](InputTime at, const QImage &image) {
+            CHECK(at == now && !image.isNull());
+            const auto &state = model.snapshot();
+            if (state.connection == Connection::lost) {
+                CHECK(state.frame_number == 42 && dial(image) == lost);
+            } else if (state.frame_number == 41) {
+                CHECK(dial(image) == first);
+            } else if (state.frame_number == 42) {
+                CHECK(zeroAllowed && at == start + 1599ms && dial(image) == zero);
+            } else {
+                CHECK(state.frame_number == 43 && dial(image) == restored);
+            }
+            ++shown;
+            last = image;
+        };
+        const auto draw = [&] {
+            const auto before = shown;
+            QEvent update(QEvent::UpdateRequest);
+            QCoreApplication::sendEvent(&window, &update);
+            CHECK(shown == before + 1);
+        };
+        const auto accept = [&](unsigned n, unsigned speed) {
+            CHECK(model.ingest(frame(n, speed, 60, -25, 480, 3100, 850, false), now)
+                  == IngestResult::accepted);
+            CHECK(model.lastAccepted() == now);
+        };
+        accept(41, 420);
+        publish();
+        draw();
+        if (diagnostics) {
+            auto *area = visualItem(view.rootObject(), QStringLiteral("overviewGesture"));
+            CHECK(area && area->isVisible());
+            QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier,
+                              area->mapToScene(QPointF(15, 15)).toPoint());
+            draw();
+            CHECK(checkText(view, "cardTitle", QStringLiteral("Подключение")));
+        }
+        CHECK(view.rootObject()->property("diagnostics").toBool() == diagnostics);
+        CHECK(checkText(view, "speed", QStringLiteral("42,0")));
+        const auto previous = last;
+        const auto before = shown;
+        const bool replace = hold == Hold::supersede || hold == Hold::close;
+        now = start + 100ms;
+        accept(42, 0);
+        if (!replace)
+            now = start + 1599ms;
+        model.advance(now);
+        publish();
+        const auto snapshot = model.snapshot();
+        CHECK(snapshot.age == (replace ? 0ms : 1499ms) && snapshot.frame_number == 42);
+        CHECK(snapshot.speed_tenths_kmh == 0 && model.lastAccepted() == start + 100ms);
+        CHECK(publications == 3 && shown == before && model.journal().size() == 1);
+        CHECK(checkText(view, "speed", QStringLiteral("0,0")));
+
+        QImage prepared;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        if (hold == Hold::beforeDraw)
+            now = start + release;
+        CHECK(!window.pending_);
+        zeroAllowed = !replace && release == 1599ms;
+        window.transfer([&](const QImage &image) {
+            CHECK(!image.isNull() && image != previous && prepared.isNull());
+            CHECK(dial(image) == zero);
+            CHECK(shown == before && checks == 0 && model.snapshot() == snapshot);
+            prepared = image;
+            if (replace) {
+                // Return this attempt only after a later frame has really been flushed.
+                window.requestRecheck();
+                now = start + 200ms;
+                accept(43, 430);
+                publish();
+                draw();
+                CHECK(last != image && checkText(view, "speed", QStringLiteral("43,0")));
+                if (hold == Hold::close)
+                    CHECK(window.close());
+            } else if (hold == Hold::afterPaint) {
+                CHECK(now == start + 1599ms);
+                now = start + release;
+            }
+        });
+        CHECK(!prepared.isNull() && checks == 0);
+        zeroAllowed = false;
+        if (replace) {
+            CHECK(shown == before + 1 && last != prepared && publications == 4);
+            now = start + 1600ms;
+            QCoreApplication::sendPostedEvents(&window, QEvent::MetaCall);
+            CHECK(checks == unsigned(hold != Hold::close));
+            CHECK(model.snapshot().frame_number == 43 && model.journal().size() == 1);
+            if (hold != Hold::close) {
+                draw();
+                CHECK(checkText(view, "speed", QStringLiteral("43,0")));
+                CHECK(model.snapshot().age == 1400ms && publications == 5);
+            } else {
+                CHECK(shown == before + 1 && publications == 4);
+            }
+            return;
+        }
+
+        if (release == 1599ms) {
+            CHECK(shown == before + 1 && last == prepared && !window.pending_);
+            CHECK(checkText(view, "status", QStringLiteral("На связи")));
+            now = start + 1600ms;
+            CHECK(view.rootObject()->setProperty("dayTheme", true));
+            window.transfer();
+        } else {
+            CHECK(shown == before && last == previous);
+        }
+        const auto admitted = before + unsigned(release == 1599ms);
+        CHECK(window.pending_);
+        // A deadline crossed while rendering must schedule its own recovery.
+        // Only the theme-change case gets a second attempt to test coalescing.
+        if (release == 1599ms)
+            window.transfer();
+        CHECK(shown == admitted && checks == 0 && publications == 3);
+        CHECK(model.snapshot() == snapshot && snapshot.connection == Connection::live);
+        QCoreApplication::sendPostedEvents(&window, QEvent::MetaCall);
+        CHECK(!window.pending_ && checks == 1 && publications == 4);
+        CHECK(model.snapshot().connection == Connection::lost);
+        CHECK(QTest::qWaitFor([&] { return shown > admitted; }, 2000));
+        CHECK(elapsed.elapsed() < 2000 && checks == 1 && publications == 4);
+        CHECK(last != previous && last != prepared && model.snapshot().connection == Connection::lost);
+        CHECK(checkText(view, "status", QStringLiteral("Нет связи")));
+        CHECK(checkText(view, "speed", QStringLiteral("—")));
+        if (diagnostics)
+            CHECK(checkText(view, "cardTitle", QStringLiteral("Подключение")));
+        const auto &journal = model.journal();
+        CHECK(journal.size() == 2 && journal.front().type == EventType::lost);
+        CHECK(journal.front().frame_number == 42 && journal.back().type == EventType::connected);
+        const auto &loss = std::get<LossFacts>(journal.front().facts);
+        CHECK(loss.age == now - start - 100ms && loss.threshold == 1500ms);
+        CHECK(model.snapshot().age == loss.age && !model.snapshot().speed_tenths_kmh);
+        model.advance(now);
+        window.requestRecheck();
+        QCoreApplication::sendPostedEvents(&window, QEvent::MetaCall);
+        CHECK(checks == 2 && publications == 4 && journal.size() == 2);
+        now += 1ms;
+        accept(43, 430);
+        publish();
+        draw();
+        CHECK(checkText(view, "speed", QStringLiteral("43,0")));
+        CHECK(journal.size() == 3 && journal.front().type == EventType::restored);
+        CHECK(journal.front().frame_number == 43 && publications == 5);
+    }
+
+    static void check()
+    {
+        using namespace std::chrono_literals;
+        for (bool diagnostics : {false, true}) {
+            for (auto hold : {Hold::beforeDraw, Hold::afterPaint})
+                for (auto release : {1599ms, 1600ms, 1601ms})
+                    run(diagnostics, hold, release);
+            run(diagnostics, Hold::supersede, 200ms);
+            run(diagnostics, Hold::close, 200ms);
+        }
+    }
+};
+
 int main(int argc, char *argv[])
 {
     QGuiApplication app(argc, argv);
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+    app.setQuitOnLastWindowClosed(false);
+    PresentationTrial::check();
     if (!testPresentation() || !pendingEviction(false) || !pendingEviction(true)) {
         qCritical("Presentation boundary test failed");
         return 1;

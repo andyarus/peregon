@@ -35,7 +35,8 @@ protected:
 
 private:
     void redraw();
-    void transfer();
+    friend struct PresentationTrial;
+    void transfer(const std::function<void(const QImage &)> &prepared = {});
     void requestRecheck();
 
     QQuickView view_;

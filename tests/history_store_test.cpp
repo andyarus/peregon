@@ -2,10 +2,14 @@
 #include "history_store.hpp"
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QMap>
 #include <QProcess>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
+#include <QUuid>
 
 #include <chrono>
 #include <cstdint>
@@ -311,14 +315,28 @@ void rollback(const QString &file, WriteStep fail)
     verifyFull(reopened, false, true);
 }
 
-int writer(const QString &file, int stop)
+const auto childFile = QStringLiteral("isolated.db");
+
+int writer(WriteStep stop, const QString &token)
 {
+    // Never accept a database path. Only the first child in a fresh, private
+    // directory can create the fixture. Replays must leave recovery files alone.
+    const auto dir = QDir::current();
+    const auto id = QUuid::fromString(token);
+    if (id.isNull() || id.toString(QUuid::WithoutBraces) != token || dir.dirName() != token
+        || !dir.isEmpty(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
+        return 2;
+    QFile output(childFile);
+    if (!output.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+        return 2;
+    output.close();
+    seed(childFile, 10000);
     HistoryStore store;
-    CHECK(store.open(file).isEmpty());
+    CHECK(store.open(childFile).isEmpty());
     const auto error = store.append(transition(), [&](WriteStep step) {
         std::printf("%d\n", static_cast<int>(step));
         std::fflush(stdout);
-        if (static_cast<int>(step) == stop) {
+        if (step == stop) {
             std::getchar(); // Parent holds stdin open until it kills this process.
             std::_Exit(EXIT_FAILURE);
         }
@@ -328,16 +346,68 @@ int writer(const QString &file, int stop)
     return EXIT_FAILURE;
 }
 
+void rejectWriter(const QString &work, const QStringList &arguments)
+{
+    // Include any journal left by a killed writer, before opening SQLite again.
+    const auto contents = [&] {
+        QMap<QString, QByteArray> result;
+        const QDir dir(work);
+        const auto files = dir.entryList(QDir::Files | QDir::Hidden | QDir::System);
+        for (const auto &name : files) {
+            QFile input(dir.filePath(name));
+            CHECK(input.open(QIODevice::ReadOnly));
+            result.insert(name, input.readAll());
+            CHECK(input.error() == QFile::NoError);
+        }
+        return result;
+    };
+    const auto before = contents();
+    QProcess child;
+    child.setWorkingDirectory(work);
+    child.start(QCoreApplication::applicationFilePath(), arguments);
+    child.closeWriteChannel();
+    CHECK(child.waitForFinished(10000) && child.exitStatus() == QProcess::NormalExit);
+    CHECK(child.exitCode() == 2 && child.readAllStandardOutput().isEmpty());
+    CHECK(contents() == before);
+}
+
+void writerArguments()
+{
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+    const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto work = dir.filePath(token);
+    CHECK(QDir().mkdir(work));
+    const auto file = QDir(work).filePath(childFile);
+    const auto phase = QString::number(static_cast<int>(committed));
+    for (const auto bad : {"", "-1", "3", "2x", "+2", "02", " 2"}) {
+        rejectWriter(work, {QStringLiteral("--writer"), QString::fromLatin1(bad), token});
+        CHECK(QDir(work).isEmpty());
+    }
+    rejectWriter(work, {QStringLiteral("--writer"), phase,
+                        QUuid::createUuid().toString(QUuid::WithoutBraces)});
+    CHECK(QDir(work).isEmpty());
+    // Both the old filename interface and a valid token in an occupied
+    // directory must leave even a full, writable database byte-for-byte intact.
+    seed(file, 10000);
+    CHECK(QFile(file).size() > 0);
+    rejectWriter(work, {QStringLiteral("--writer"), file, phase});
+    rejectWriter(work, {QStringLiteral("--writer"), phase, token});
+}
+
 void interrupted(WriteStep stop)
 {
     QTemporaryDir dir;
     CHECK(dir.isValid());
-    const auto file = dir.filePath(QStringLiteral("isolated.db"));
-    seed(file, 10000);
+    const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto work = dir.filePath(token);
+    CHECK(QDir().mkdir(work));
+    const auto file = QDir(work).filePath(childFile);
+    const QStringList args{QStringLiteral("--writer"), QString::number(static_cast<int>(stop)), token};
     QProcess child;
+    child.setWorkingDirectory(work);
     child.setProcessChannelMode(QProcess::ForwardedErrorChannel);
-    child.start(QCoreApplication::applicationFilePath(),
-                {QStringLiteral("--writer"), file, QString::number(static_cast<int>(stop))});
+    child.start(QCoreApplication::applicationFilePath(), args);
     CHECK(child.waitForStarted(5000));
     for (const auto step : {inserted, evicted, committed}) {
         while (!child.canReadLine())
@@ -347,7 +417,8 @@ void interrupted(WriteStep stop)
             break;
     }
     child.kill();
-    CHECK(child.waitForFinished(5000));
+    CHECK(child.waitForFinished(5000) && child.exitStatus() == QProcess::CrashExit);
+    rejectWriter(work, args);
     HistoryStore store;
     CHECK(store.open(file).isEmpty());
     verifyFull(store, stop == committed, false);
@@ -360,8 +431,14 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     const auto args = app.arguments();
-    if (args.size() == 4 && args[1] == QStringLiteral("--writer"))
-        return writer(args[2], args[3].toInt());
+    if (args.size() != 1) {
+        if (args.size() == 4 && args[1] == QStringLiteral("--writer")) {
+            for (const auto step : {inserted, evicted, committed})
+                if (args[2] == QString::number(static_cast<int>(step)))
+                    return writer(step, args[3]);
+        }
+        return 2;
+    }
     QTemporaryDir dir;
     CHECK(dir.isValid());
     HistoryStore unavailable;
@@ -375,6 +452,7 @@ int main(int argc, char **argv)
     clockChange(dir.filePath(QStringLiteral("forward.db")), UtcTime{72h}, false);
     rollback(dir.filePath(QStringLiteral("insert.db")), inserted);
     rollback(dir.filePath(QStringLiteral("delete.db")), evicted);
+    writerArguments();
     for (const auto step : {inserted, evicted, committed})
         interrupted(step);
 }

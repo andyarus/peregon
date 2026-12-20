@@ -66,7 +66,7 @@ void Presentation::requestRecheck()
     }, Qt::QueuedConnection);
 }
 
-void Presentation::transfer()
+void Presentation::transfer(const std::function<void(const QImage &)> &prepared)
 {
     if (stopped_ || !isExposed() || size().isEmpty())
         return;
@@ -91,6 +91,8 @@ void Presentation::transfer()
     if (transferred && store_.paintDevice()->devType() == QInternal::Image)
         observed = static_cast<QImage *>(store_.paintDevice())->copy();
     store_.endPaint();
+    if (prepared)
+        prepared(observed); // Test-only pause with the complete buffer, before admission.
 
     // Reject the entire prepared buffer, including redraws of the same data.
     if (stopped_ || version != generation_ || !isExposed())

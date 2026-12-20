@@ -494,8 +494,24 @@ struct PresentationTrial {
             CHECK(!image.isNull());
             const auto scale = image.devicePixelRatio();
             return image.copy(0, qRound(90 * scale), qRound(370 * scale), qRound(136 * scale))
-                .convertToFormat(QImage::Format_RGB32)
-                .convertToFormat(QImage::Format_Mono, Qt::ThresholdDither);
+                .convertToFormat(QImage::Format_RGB32);
+        };
+        // Antialiasing can put the same glyph on opposite sides of a binary
+        // threshold in two Qt scenes. Bound every RGB channel at every pixel.
+        const auto matches = [](const QImage &image, const QImage &target) {
+            if (image.isNull() || image.size() != target.size())
+                return false;
+            for (int y = 0; y < image.height(); ++y) {
+                const auto *actual = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+                const auto *expected = reinterpret_cast<const QRgb *>(target.constScanLine(y));
+                for (int x = 0; x < image.width(); ++x) {
+                    if (qAbs(qRed(actual[x]) - qRed(expected[x])) > 24
+                        || qAbs(qGreen(actual[x]) - qGreen(expected[x])) > 24
+                        || qAbs(qBlue(actual[x]) - qBlue(expected[x])) > 24)
+                        return false;
+                }
+            }
+            return true;
         };
         QQuickView reference;
         TripSnapshot expected{.session = 1};
@@ -518,18 +534,28 @@ struct PresentationTrial {
         const bool day = release == 1599ms;
         const auto lost = sample(std::nullopt, day, QStringLiteral("—"));
         const auto restored = sample(430, day, QStringLiteral("43,0"));
-        CHECK(first != zero && lost != zero && restored != lost && restored != zero);
+        const auto freshZero = day ? sample(0, true, QStringLiteral("0,0")) : zero;
+        CHECK(!matches(first, zero) && !matches(lost, freshZero));
+        CHECK(!matches(restored, lost) && !matches(restored, freshZero));
+        // A stale speed with an updated status must fail in either theme.
+        const int cut = qRound(46 * lost.devicePixelRatio());
+        const auto speedRegion = [cut](const QImage &part) {
+            return part.copy(0, cut, part.width(), part.height() - cut);
+        };
+        CHECK(!matches(speedRegion(lost), speedRegion(freshZero)));
+        CHECK(!matches(lost.copy(0, 0, lost.width(), cut),
+                       freshZero.copy(0, 0, freshZero.width(), cut)));
         window.transferred = [&](InputTime at, const QImage &image) {
             CHECK(at == now && !image.isNull());
             const auto &state = model.snapshot();
             if (state.connection == Connection::lost) {
-                CHECK(state.frame_number == 42 && dial(image) == lost);
+                CHECK(state.frame_number == 42 && matches(dial(image), lost));
             } else if (state.frame_number == 41) {
-                CHECK(dial(image) == first);
+                CHECK(matches(dial(image), first));
             } else if (state.frame_number == 42) {
-                CHECK(zeroAllowed && at == start + 1599ms && dial(image) == zero);
+                CHECK(zeroAllowed && at == start + 1599ms && matches(dial(image), zero));
             } else {
-                CHECK(state.frame_number == 43 && dial(image) == restored);
+                CHECK(state.frame_number == 43 && matches(dial(image), restored));
             }
             ++shown;
             last = image;
@@ -582,7 +608,7 @@ struct PresentationTrial {
         zeroAllowed = !replace && release == 1599ms;
         window.transfer([&](const QImage &image) {
             CHECK(!image.isNull() && image != previous && prepared.isNull());
-            CHECK(dial(image) == zero);
+            CHECK(matches(dial(image), zero));
             CHECK(shown == before && checks == 0 && model.snapshot() == snapshot);
             prepared = image;
             if (replace) {

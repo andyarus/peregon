@@ -206,7 +206,7 @@ QQuickItem *visual(QQuickItem *item, const QString &name)
 enum class Case { ordinary, boundary, waitingFault, liveFault, stopFault, take, decode, accepted };
 
 struct Diagnostics {
-    std::function<void(const QByteArray &)> publish, verify;
+    std::function<void(const QByteArray &, const QByteArray &)> publish, verify;
 };
 
 void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
@@ -218,21 +218,39 @@ void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
     TripSnapshot expected{.session = 1};
     InputStats stats{};
     std::vector<Event> events, observed;
+    // Scripted pairs and events form the oracle, independent of TripModel.
+    int gaps = 0, outages = 0, recoveries = 0;
+    QJsonValue lostFrame, restoredFrame, lastOutage;
+    QJsonArray intervals;
+    const auto pair = [&](int skipped, int elapsed) {
+        gaps += skipped;
+        intervals.append(elapsed);
+    };
     const auto event = [&](EventType type, unsigned frame, auto facts) {
         events.push_back({source.run, events.size() + 1, 1, UtcTime{} + at, frame, type, facts});
+        if (type == lost) {
+            ++outages;
+            lostFrame = qint64(frame);
+        } else if (type == restored) {
+            ++recoveries;
+            restoredFrame = qint64(frame);
+            CHECK(!intervals.isEmpty());
+            lastOutage = intervals.last().toInt() - 1500;
+        }
     };
     model.onEvent([&](const Event &e) { observed.push_back(e); });
 
     PanelSourceStatus status{true, 0, {}};
     Presentation window([] { CHECK(false); }, clock);
-    QByteArray json;
+    QByteArray json, full;
     std::uint64_t publications = 0;
     window.presentedState = [&](const TripSnapshot &state, const InputStats &input,
                                 const PanelSourceStatus &published) {
         CHECK(state == expected && input == stats && published.revision == publications);
         json = statusJson(state, input, published);
+        full = qualityJson(json, published.quality);
         if (http.publish)
-            http.publish(json);
+            http.publish(json, full);
         ++publications;
     };
     CHECK(window.start(model, status));
@@ -248,6 +266,7 @@ void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
         previous = model.snapshot();
         previousStats = loop.stats();
         ++status.revision;
+        status.quality = model.quality();
         window.publish(model, previousStats, status);
     });
     auto *timer = loop.findChild<QTimer *>();
@@ -275,6 +294,17 @@ void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
         CHECK(cards.size() == qsizetype(events.size()));
         const auto rows = QJsonDocument::fromVariant(cards).toJson(QJsonDocument::Compact);
         const auto state = QJsonDocument::fromJson(json).object();
+        // These short traces have at most two intervals, in nondecreasing order.
+        const auto minimum = intervals.isEmpty() ? QJsonValue{} : intervals.first();
+        const auto last = intervals.isEmpty() ? QJsonValue{} : intervals.last();
+        const QJsonObject quality{
+            {"gaps", gaps}, {"gaps_saturated", false}, {"intervals", int(intervals.size())},
+            {"min_ms", minimum}, {"max_ms", last}, {"last_ms", last}, {"recent_ms", intervals},
+            {"outages", outages}, {"recoveries", recoveries}, {"last_outage_ms", lastOutage},
+            {"last_lost_frame", lostFrame}, {"last_restored_frame", restoredFrame}};
+        auto projected = QJsonDocument::fromJson(full).object();
+        CHECK(projected.take("quality").toObject() == quality);
+        CHECK(projected == state);
         CHECK(state.value("revision").toInteger(-1) == qint64(status.revision));
         CHECK(state.value("input_fault") == QJsonValue(stats.fault));
         CHECK(state.value("source_errors").toInteger(-1) == qint64(stats.failures));
@@ -293,11 +323,11 @@ void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
         else
             CHECK(state.value("readings").isNull());
         if (http.verify)
-            http.verify(json);
+            http.verify(json, full);
         const auto removed = QJsonDocument(source.removed).toJson(QJsonDocument::Compact);
         std::printf("[%lld,%d,%u,%u,%u,%u,%s,%s,%s]\n", static_cast<long long>(at.count()),
                     int(trigger), source.pending, source.decoded, source.polls, source.attempts,
-                    removed.constData(), json.constData(), rows.constData());
+                    removed.constData(), full.constData(), rows.constData());
     };
     const auto send = [&](const Unit &unit) {
         CHECK(!source.pending);
@@ -316,11 +346,15 @@ void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
         auto *pane = visible(window, "counters");
         CHECK(pane->setProperty("scrollY", pane->property("maxY")));
     };
+    const auto label = [&](const QString &name, const QString &value) {
+        auto *item = visual(root, name);
+        CHECK(item && item->isVisible());
+        const auto actual = item->property("text").toString();
+        if (actual != value)
+            qCritical() << name << "expected" << value << "got" << actual;
+        CHECK(actual == value);
+    };
     const auto counters = [&] {
-        const auto label = [&](const QString &name, const QString &value) {
-            auto *item = visual(root, name);
-            CHECK(item && item->isVisible() && item->property("text").toString() == value);
-        };
         label("serviceВход", stats.fault ? "Вход: Сбой операций" : "Вход: Работает");
         label("counterПосле паузы", QString::number(stats.discarded_pause));
         label("counterСбои входа", QString::number(stats.failures));
@@ -399,6 +433,12 @@ void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
             expected = {1, Connection::live, Alarm::inactive, Alarm::inactive,
                         n, 0ms, 420, 60, -25, 480, 3100, 850, false, accepted + 1, {}};
             stats.last_accepted = clock();
+            if (type == restored) {
+                if (test == Case::liveFault || test == Case::take)
+                    pair(1, test == Case::liveFault ? 1626 : 1601); // 41 to 43
+                else
+                    pair(0, delay == 2100ms ? 2101 : 1501); // 42 to 43
+            }
             event(type, n, FrameFacts{420, 60, false});
             source.enqueue(n);
             step(Trigger::ready);
@@ -465,6 +505,7 @@ void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
                 expected = {1, Connection::live, Alarm::inactive, Alarm::inactive,
                             42, delay, 0, 60, -25, 480, 3100, 850, false, 2, {}};
                 stats.last_accepted = clock();
+                pair(0, 100);
             }
             step(Trigger::ready);
             source.beforeTake = {};
@@ -563,6 +604,7 @@ void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
         expected = {1, Connection::live, Alarm::inactive, Alarm::inactive,
                     75, 0ms, 420, 60, -25, 480, 3100, 850, false, 2, {}};
         stats.last_accepted = clock();
+        pair(33, 2126);
         event(restored, 75, FrameFacts{420, 60, false});
         source.enqueue(75);
         step(Trigger::ready);
@@ -572,6 +614,27 @@ void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
         text(window, "status", "На связи");
         text(window, "speed", "42,0");
         text(window, "frame", "75");
+        const auto toggle = visible(window, "toggleJournal")->mapToScene(QPointF(10, 10));
+        QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, toggle.toPoint());
+        transfer(window);
+        CHECK(!root->property("journalOpen").toBool());
+        // Only 41 at 0 ms and 75 at 2126 ms were accepted. Neither the drain
+        // nor the failed read of 74 may move the interval or recovery baseline.
+        label("diagnosticsTitle", "Текущий запуск · ревизия 5");
+        label("qualityGaps", "33");
+        label("qualityIntervals", "1");
+        label("qualityWindow", "1 / 32");
+        label("qualityMin", "2126");
+        label("qualityMax", "2126");
+        label("qualityLast", "2126");
+        label("qualityOutages", "1");
+        label("qualityRecoveries", "1");
+        label("qualityLostFrame", "41");
+        label("qualityRestoredFrame", "75");
+        label("qualityLastOutage", "626");
+        auto *bar = visual(root, "qualityBar0");
+        CHECK(bar && bar->isVisible() && bar->property("sample").toString() == "2126");
+        CHECK(!visual(root, "qualityBar1"));
         window.transferred = {};
         model.onAccepted({});
         loop.stop();
@@ -629,6 +692,7 @@ void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
     expected = {1, Connection::live, Alarm::inactive, Alarm::inactive,
                 0, 0ms, 590, 60, 33, 512, 3000, 700, false, 2, expected.rejected};
     stats.last_accepted = clock();
+    pair(0, 1501);
     for (const auto type : {restored, doors_off, speed_off})
         event(type, 0, FrameFacts{590, 60, false});
     send(corrected);
@@ -694,6 +758,7 @@ void trace(Case test, milliseconds delay = 0ms, const Diagnostics &http = {})
     stats.last_accepted = clock();
     expected = {1, Connection::live, Alarm::inactive, Alarm::inactive,
                 42, 0ms, 590, 60, 33, 512, 3000, 700, false, 3, expected.rejected};
+    pair(41, 1501);
     event(restored, 42, FrameFacts{590, 60, false});
     send(fresh);
     transfer(window);
@@ -721,20 +786,26 @@ void faultWithHttp()
     server.start();
     CHECK(QTest::qWaitFor([&] { return port != 0; }, 5000));
     int replies = 0, faults = 0;
+    const auto get = [&](const QByteArray &resource, const QByteArray &expected) {
+        QTcpSocket client;
+        client.setProxy(QNetworkProxy{QNetworkProxy::NoProxy});
+        client.connectToHost(QHostAddress::LocalHost, port);
+        const auto request = "GET /api/v1/" + resource + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        CHECK(client.write(request) == request.size());
+        CHECK(QTest::qWaitFor([&] { return client.state() == QAbstractSocket::UnconnectedState; }, 5000));
+        const auto response = client.readAll();
+        const auto end = response.indexOf("\r\n\r\n");
+        if (!response.startsWith("HTTP/1.1 200 OK\r\n"))
+            qCritical() << resource << response.left(response.indexOf("\r\n"));
+        CHECK(end > 0 && response.startsWith("HTTP/1.1 200 OK\r\n"));
+        CHECK(response.contains("\r\nContent-Type: application/json\r\n"));
+        CHECK(response.mid(end + 4) == expected);
+    };
     const Diagnostics http{
-        [&](const QByteArray &body) { server.publish(body); },
-        [&](const QByteArray &expected) {
-            QTcpSocket client;
-            client.setProxy(QNetworkProxy{QNetworkProxy::NoProxy});
-            client.connectToHost(QHostAddress::LocalHost, port);
-            const QByteArray request = "GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n";
-            CHECK(client.write(request) == request.size());
-            CHECK(QTest::qWaitFor([&] { return client.state() == QAbstractSocket::UnconnectedState; }, 5000));
-            const auto response = client.readAll();
-            const auto end = response.indexOf("\r\n\r\n");
-            CHECK(end > 0 && response.startsWith("HTTP/1.1 200 OK\r\n"));
-            CHECK(response.contains("\r\nContent-Type: application/json\r\n"));
-            CHECK(response.mid(end + 4) == expected);
+        [&](const QByteArray &body, const QByteArray &full) { server.publish(body, full); },
+        [&](const QByteArray &expected, const QByteArray &full) {
+            get("status", expected);
+            get("quality", full);
             ++replies;
             if (QJsonDocument::fromJson(expected).object().value("input_fault").toBool())
                 ++faults;

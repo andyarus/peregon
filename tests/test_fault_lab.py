@@ -193,6 +193,65 @@ class Polling(unittest.TestCase):
                 self.assertEqual(samples[-1]["status"], new)
                 self.assertEqual(samples[-1]["observed_ns"], 510 * lab.MS)
 
+    def test_age_of_new_revision_respects_previous_request_start(self):
+        # №0 отправлен в 101 мс и виден к 102 мс. Первый GET после
+        # отправки №1 начат в 201 мс. Он ещё может вернуть старую публикацию.
+        steps = self.plan["normal"][:3]
+        for ages, interval, valid in [([25, 50, 75], 118, False),
+                                      ([25, 98], 111, False),
+                                      ([25, 99], 111, True),
+                                      ([25, 25, 25], 100, False),
+                                      ([25, 25, 25], 118, True)]:
+            with self.subTest(ages=ages, interval=interval):
+                self.now = 0
+                final = dict(snapshot(1), revision=2 + len(set(ages)))
+                final["quality"].update(last_ms=interval, min_ms=interval, max_ms=interval,
+                                        recent_ms=[interval])
+                ticks = [dict(snapshot(0), age_ms=a, revision=2 + ages.index(a)) for a in ages]
+                replies = iter([snapshot(), snapshot(0), *ticks, final])
+
+                def read(port):
+                    self.now += lab.MS
+                    return next(replies)
+
+                self.reader.side_effect = read
+                samples = []
+                for step in steps:
+                    self.observe(step, samples)
+                if valid:
+                    lab.verify("normal", steps, samples)
+                else:
+                    with self.assertRaises(ValueError):
+                        lab.verify("normal", steps, samples)
+
+    def test_new_frame_cannot_precede_publication_of_the_last_tick(self):
+        steps = self.plan["normal"][:3]
+        for age in (13, 14):
+            with self.subTest(age=age):
+                self.now = 0
+                tick = dict(snapshot(0), age_ms=25, revision=2)
+                later = dict(snapshot(0), age_ms=105, revision=3)
+                final = dict(snapshot(1), age_ms=age, revision=4)
+                final["quality"].update(last_ms=105, min_ms=105, max_ms=105, recent_ms=[105])
+                replies = iter([snapshot(), snapshot(0), tick, tick, later, final])
+
+                def read(port):
+                    reply = next(replies)
+                    self.now += lab.MS if reply is not final else 3 * lab.MS // 2
+                    return reply
+
+                self.reader.side_effect = read
+                samples = []
+                for step in steps:
+                    self.observe(step, samples)
+                # Последний тик опубликован не раньше 207 мс.
+                # Ответ в 220,5 мс допускает возраст нового кадра не более 13 мс.
+                if age == 13:
+                    lab.verify("normal", steps, samples)
+                else:
+                    with self.assertRaises(ValueError):
+                        lab.verify("normal", steps, samples)
+
     def test_outage_cannot_hide_an_age_regression_between_ticks(self):
         prior = snapshot(1)
         tick = dict(prior, age_ms=25, revision=3)

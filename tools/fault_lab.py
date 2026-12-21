@@ -153,6 +153,13 @@ def check_elapsed(previous_send, previous_age, status, observed, prefix):
           f"новый возраст {age}, прошло не более {elapsed} мс")
 
 
+def earliest_receipt(bound, observed, age, prefix):
+    # Новая ревизия могла появиться во время предыдущего GET.
+    # До его начала она ещё не была опубликована. Возраст округлён вниз.
+    check(type(bound) is int and 0 <= bound <= observed, f"{prefix} неверное начало запроса")
+    return bound - (age + 1) * MS + 1
+
+
 def receipt_window(window, sample, admitted, prior, prefix):
     """Возможные моменты чтения последнего принятого пакета, в нс, включая границы."""
     sent, observed = sample["sent_ns"], sample["observed_ns"]
@@ -163,10 +170,14 @@ def receipt_window(window, sample, admitted, prior, prefix):
         earliest, latest = window
         prior_age = prior["status"]["age_ms"]
         after = sent if sent is not None else prior["observed_ns"]
-        for at, tick in sample.get("ticks", []):
+        ticks = sample.get("ticks", [])
+        bounds = sample.get("tick_after_ns", [0] * len(ticks))
+        check(len(bounds) == len(ticks), f"{prefix} неполные границы опроса")
+        for (at, tick), bound in zip(ticks, bounds):
             check(type(tick) is int and prior_age < tick and type(at) is int
                   and after <= at <= observed and (prior_age >= 1500 or tick < 1500),
                   f"{prefix} неверный тик")
+            earliest = max(earliest, earliest_receipt(bound, at, tick, prefix))
             latest = min(latest, at - tick * MS)
             after, prior_age = at, tick
         check(earliest <= latest, f"{prefix} противоречивые тики")
@@ -179,13 +190,18 @@ def receipt_window(window, sample, admitted, prior, prefix):
             check(type(floor) is int and type(interval) is int and prior_age <= floor <= interval,
                   f"{prefix} интервал меньше наблюдавшегося возраста")
             # При округлении вниз d миллисекунд означает [d, d + 1).
-            earliest = max(sent, earliest + interval * MS)
+            # Один поток публикует последний тик прежнего кадра до
+            # чтения нового. При равных целых мс порядок остаётся важен.
+            last_tick = bounds[-1] if bounds else 0
+            earliest = max(sent, last_tick, earliest + interval * MS)
             latest += (interval + 1) * MS - 1
     else:
         check(window is not None and age >= prior_age, f"{prefix} возраст уменьшился")
         if sent is not None:
             # Отказ зарегистрирован не раньше отправки отклонённого пакета.
             earliest = max(earliest, sent - (age + 1) * MS + 1)
+    bound = sample.get("after_request_ns", 0)
+    earliest = max(earliest, earliest_receipt(bound, observed, age, prefix))
     latest = min(latest, observed - age * MS)
     check(earliest <= latest, f"{prefix} нет допустимого времени приёма")
     return earliest, latest
@@ -341,19 +357,24 @@ def observe(step, samples, panel, out, udp, port):
         time.sleep(max(0, target - time.perf_counter_ns()) / 1e9)
         sent = time.perf_counter_ns()
         check(out.sendto(packet, (HOST, udp)) == len(packet), "неполная отправка UDP")
+    previous_request = samples[-1].get("request_ns", 0) if samples else 0
     sample = dict(sent_ns=sent)
     samples.append(sample)
     deadline = time.perf_counter_ns() + (3000 if expected["connection"] == "lost" else 1000) * MS
     while True:
         check(panel.poll() is None, "панель завершилась")
+        request = time.perf_counter_ns()
         data = read_snapshot(port)
         now = time.perf_counter_ns()
-        sample.update(status=data, observed_ns=now)
+        sample.update(status=data, observed_ns=now, request_ns=request,
+                      after_request_ns=previous_request)
         check(now <= deadline, f"{prefix} нет подтверждения за отведённое время")
         if previous is None or not is_retry(previous, data, samples, now, prefix):
             break
         if data["age_ms"] != previous["age_ms"]:
             sample.setdefault("ticks", []).append([now, data["age_ms"]])
+            sample.setdefault("tick_after_ns", []).append(previous_request)
+        previous_request = request
         previous = data
         time.sleep(0.005 if frame is not None else 0.025)
     for key in ("session", "frame", "connection", "accepted_frames", "rejected"):

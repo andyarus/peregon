@@ -49,10 +49,11 @@ void StatusServer::stop()
     quit();
 }
 
-void StatusServer::publish(QByteArray compactJson)
+void StatusServer::publish(QByteArray compactJson, QByteArray qualityJson)
 {
     std::lock_guard lock(mutex_);
     latest_.swap(compactJson);
+    quality_.swap(qualityJson);
     if (trace_)
         trace_(true);
 }
@@ -75,7 +76,8 @@ void StatusServer::readRequest(QTcpSocket *client)
     if (line.size() != 3 || line[0].isEmpty() || !line[1].startsWith('/') ||
         (line[2] != "HTTP/1.1" && line[2] != "HTTP/1.0"))
         return respond(client, "400 Bad Request");
-    if (line[1] != "/api/v1/status")
+    const bool quality = line[1] == "/api/v1/quality";
+    if (!quality && line[1] != "/api/v1/status")
         return respond(client, "404 Not Found");
     if (line[0] != "GET")
         return respond(client, "405 Method Not Allowed");
@@ -84,7 +86,7 @@ void StatusServer::readRequest(QTcpSocket *client)
     {
         // Implicit sharing keeps this revision alive across concurrent publications.
         std::lock_guard lock(mutex_);
-        body = latest_;
+        body = quality ? quality_ : latest_;
         if (trace_)
             trace_(false);
     }

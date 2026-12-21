@@ -3,17 +3,24 @@
 import argparse
 from pathlib import Path
 import subprocess
-import tempfile
 import xml.etree.ElementTree as ET
 
 
 def verify(suite, *, core_only, full):
     required = {"decoder.frame_crc", "model.startup", "model.events",
                 "input.dispatcher", "input.fields", "simulator.protocol", "history.view"}
+    required.update({"fault.validators", "soak.validators",
+                     "quality.Trip.OnlyAcceptedPairsAdvanceTheBaseline",
+                     "quality.Trip.WrapHasNoGapAndZeroIsAnInterval",
+                     "quality.Trip.WideTotalsAndSaturation",
+                     "quality.Trip.WindowEvictionPreservesRunExtrema",
+                     "quality.Trip.RejectedPacketMayTriggerTimeoutButCannotRecover"})
+    required.update(f"quality.Wire/Packet.RequiresWholeDatagram/{n}" for n in (0, 1, 22, 23, 24, 25))
+    required.update(f"quality.Edge/Deadline.TimeoutPrecedesAdmission/{ms}" for ms in (1499, 1500, 1501))
     if full and not core_only:
-        required.update({"simulator.acceptance", "probe.outage", "panel.services", "panel.selection"})
+        required.update({"fault.lab", "simulator.acceptance", "probe.outage", "panel.services", "panel.selection"})
     if not core_only:
-        required.update({"input.udp", "input.loop", "input.acceptance", "panel.startup", "panel.cards",
+        required.update({"panel.quality", "input.udp", "input.loop", "input.acceptance", "panel.startup", "panel.cards",
                          "history.store", "history.worker", "panel.history", "http.server",
                          "probe.calibration", "panel.layout", "panel.frames"})
 
@@ -40,16 +47,17 @@ def main():
     parser.add_argument("--fast", action="store_true")
     parser.add_argument("--core-only", action="store_true")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as tmp:
-        report = Path(tmp) / "ctest.xml"
-        command = [
-            "ctest", "--test-dir", args.build_dir, "-C", args.config,
-            "--output-on-failure", "--no-tests=error", "--output-junit", str(report),
-        ]
-        if args.fast:
-            command.extend(["-LE", "^(slow|integration)$"])
-        subprocess.run(command, check=True)
-        verify(ET.parse(report).getroot(), core_only=args.core_only, full=not args.fast)
+    report = Path(args.build_dir).resolve() / "Testing" / "ctest.xml"
+    report.parent.mkdir(exist_ok=True)
+    report.unlink(missing_ok=True)
+    command = [
+        "ctest", "--test-dir", args.build_dir, "-C", args.config,
+        "--output-on-failure", "--no-tests=error", "--output-junit", str(report),
+    ]
+    if args.fast:
+        command.extend(["-LE", "^(slow|integration)$"])
+    subprocess.run(command, check=True)
+    verify(ET.parse(report).getroot(), core_only=args.core_only, full=not args.fast)
 
 
 if __name__ == "__main__":

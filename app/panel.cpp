@@ -10,9 +10,34 @@
 
 namespace {
 
-QString value(const std::optional<std::uint16_t> &number)
+template<typename T>
+QString value(const std::optional<T> &number)
 {
     return number ? QString::number(*number) : QStringLiteral("—");
+}
+
+QVariantMap qualityState(const peregon::LinkQuality &quality)
+{
+    // QML numbers lose integer precision above 2^53. Only the bar heights
+    // need floating point arithmetic, so keep every readout as decimal text.
+    QStringList recent;
+    recent.reserve(qsizetype(quality.recent_ms.size()));
+    for (const auto interval : quality.recent_ms)
+        recent.append(QString::number(interval));
+    return {
+        {QStringLiteral("gaps"), QString::number(quality.gaps)},
+        {QStringLiteral("saturated"), quality.gaps_saturated},
+        {QStringLiteral("intervals"), QString::number(quality.intervals)},
+        {QStringLiteral("min"), value(quality.min_ms)},
+        {QStringLiteral("max"), value(quality.max_ms)},
+        {QStringLiteral("last"), value(quality.last_ms)},
+        {QStringLiteral("outages"), QString::number(quality.outages)},
+        {QStringLiteral("recoveries"), QString::number(quality.recoveries)},
+        {QStringLiteral("lostFrame"), value(quality.last_lost_frame)},
+        {QStringLiteral("restoredFrame"), value(quality.last_restored_frame)},
+        {QStringLiteral("lastOutage"), value(quality.last_outage_ms)},
+        {QStringLiteral("recent"), recent},
+    };
 }
 
 QString speed(const std::optional<std::uint16_t> &tenths)
@@ -74,6 +99,7 @@ QVariantMap panelState(QQuickView &view, const peregon::TripSnapshot &snapshot,
         {QStringLiteral("live"), source.open && snapshot.connection == Connection::live},
         {QStringLiteral("lost"), snapshot.connection == Connection::lost},
         {QStringLiteral("revision"), QString::number(source.revision)},
+        {QStringLiteral("quality"), qualityState(source.quality)},
         {QStringLiteral("frame"), snapshot.frame_number
              ? QVariant::fromValue<qulonglong>(*snapshot.frame_number) : QVariant{}},
         {QStringLiteral("age"), snapshot.age ? QString::number(snapshot.age->count())

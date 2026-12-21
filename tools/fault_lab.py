@@ -1,0 +1,371 @@
+"""T-24 и T-25. Снимок диагностики или проверка панели через локальные UDP и HTTP."""
+
+import argparse
+import csv
+import http.client
+import json
+import os
+from pathlib import Path
+import random
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from simulator.peregon_simulator import Telemetry, pack_frame
+
+HOST = "127.0.0.1"
+MS = 1_000_000
+REASONS = "length signature version flags crc range session duplicate old_or_ambiguous".split()
+STATUS_KEYS = set(("revision session frame connection age_ms readings alarms accepted_frames rejected "
+                   "discarded_after_pause source_errors discarded_after_error input_fault unsaved_events "
+                   "sqlite quality").split())
+QUALITY_KEYS = set(("gaps gaps_saturated intervals min_ms max_ms last_ms recent_ms outages recoveries "
+                    "last_outage_ms last_lost_frame last_restored_frame").split())
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def make_plan(seed):
+    """Исход каждой посылки задан в сценарии, независимо от решения приёмника."""
+    rng = random.Random(seed)
+    plan = {}
+
+    def begin(name, session=38):
+        steps = plan[name] = []
+        foreign = 39 if session == 38 else 38
+        rejected = dict.fromkeys(REASONS, 0)
+        accepted = gaps = 0
+        last = lost = restored = None
+
+        def step(frame=None, delay=20, *, reject=None, skip=0):
+            nonlocal accepted, gaps, last, lost, restored
+            if frame is None:
+                lost = last
+            elif reject:
+                rejected[reject] += 1
+            else:
+                accepted += 1
+                last = frame
+                gaps += skip
+                if lost is not None and restored is None:
+                    restored = frame
+            state = "waiting" if not accepted else "lost" if frame is None else "live"
+            quality = dict(gaps=gaps, gaps_saturated=False, intervals=max(0, accepted - 1),
+                           outages=int(lost is not None), recoveries=int(restored is not None),
+                           last_lost_frame=lost, last_restored_frame=restored)
+            expected = dict(session=session, connection=state, frame=last, accepted_frames=accepted,
+                            rejected=rejected.copy(), quality=quality)
+            steps.append(dict(frame=frame, delay_ms=delay if frame is not None else 0,
+                              session=foreign if reject == "session" else session,
+                              corrupt_crc=reject == "crc", expected=expected))
+
+        step()  # контроль до первой отправки
+        return step
+
+    for name, count, delay in (("normal", 11, 100), ("fast", 51, 20)):
+        send = begin(name)
+        for number in range(count):
+            send(number, delay)
+    for loss in (1, 5, 10, 30):
+        send = begin(f"loss-{loss}")
+        missing = set(rng.sample(range(1, 101), loss))
+        pending = 0
+        for number in range(102):
+            if number in missing:
+                pending += 1
+            else:
+                send(number, skip=pending)
+                pending = 0
+
+    send = begin("jitter")
+    send(0)
+    for number, delay in enumerate(rng.sample([40, 60, 80, 160, 220, 300], 6), 1):
+        send(number, delay)
+    send = begin("crc")
+    send(0)
+    send(1, reject="crc")
+    send(2, skip=1)
+    send = begin("duplicates")
+    send(0)
+    send(0, reject="duplicate")
+    send(0, reject="duplicate")
+    send(1)
+    send = begin("reorder")
+    send(0)
+    send(2, skip=1)
+    send(1, reject="old_or_ambiguous")
+    send(3)
+    send = begin("outage")
+    send(0)
+    send(1)
+    send()  # дождаться lost до восстановления
+    send(2, 100)
+    send = begin("foreign")
+    send(15)
+    send(16, reject="session")
+    send(16)
+    send = begin("restart", 39)
+    send(0)
+    send(17, reject="session")
+    send(1)
+    send = begin("crc-stream")
+    send(0)
+    for number in range(1, 33):
+        send(number, 15, reject="crc")
+    send(33, skip=32)
+    return plan
+
+
+def check_timing(name, times_ms):
+    delays = [b - a for a, b in zip(times_ms, times_ms[1:])]
+    check(delays and min(delays) > 0, "отсутствуют интервалы отправки")
+    rate = len(delays) * 1000 / sum(delays)
+    spread = max(delays) - min(delays)
+    if name == "fast":
+        check(rate > 10, f"частота всего {rate:.2f} Гц")
+    if name == "normal":
+        check(9 <= rate <= 11, f"нештатная частота {rate:.2f} Гц")
+    if name == "jitter":
+        check(spread >= 150, f"разброс всего {spread:.1f} мс")
+    return dict(hz=rate, min_delay_ms=min(delays), max_delay_ms=max(delays), spread_ms=spread)
+
+
+def verify(name, steps, samples):
+    check(steps and len(samples) == len(steps), "неполный набор наблюдений")
+    previous = outage = None
+    intervals = []
+    times = []
+    for index, (step, sample) in enumerate(zip(steps, samples)):
+        expected, status = step["expected"], sample["status"]
+        sent, observed = sample["sent_ns"], sample["observed_ns"]
+        prefix = f"{name}[{index}]"
+        if step["frame"] is not None:
+            check(samples[index - 1]["observed_ns"] <= sent <= observed,
+                  f"{prefix} нарушен порядок отправок и наблюдений")
+            times.append(sent / MS)
+        if index:
+            check(status["revision"] > samples[index - 1]["status"]["revision"],
+                  f"{prefix} ревизия не сменилась")
+        state = expected["connection"]
+        readings = None if state != "live" else dict(
+            speed_tenths_kmh=420, speed_limit_kmh=60, effort_percent=0, pressure_kpa=480,
+            voltage_v=3100, distance_m=expected["frame"], doors_open=False)
+        if expected["accepted_frames"] > (len(intervals) + 1 if previous else 0):
+            if previous:
+                # Время приёма лежит между отправкой и получением ответа HTTP.
+                low = (sent - previous["observed_ns"]) // MS
+                high = (observed - previous["sent_ns"]) // MS
+                actual = status["quality"]["last_ms"]
+                check(type(actual) is int and low <= actual <= high,
+                      f"{prefix} интервал {actual} вне [{low}, {high}] мс")
+                intervals.append(actual)
+                if steps[index - 1]["expected"]["connection"] == "lost":
+                    check(actual >= 1500, f"{prefix} преждевременное восстановление")
+                    outage = actual - 1500
+            previous = sample
+        age = status["age_ms"]
+        if state == "waiting":
+            check(age is None, f"{prefix} неожиданный возраст")
+        else:
+            # Новый отказ обязан сохранить возраст предыдущего принятого кадра.
+            lower = 1500 if state == "lost" else max(0, (sent - previous["observed_ns"]) // MS)
+            upper = (observed - previous["sent_ns"]) // MS
+            if state == "live":
+                upper = min(1499, upper)
+            check(type(age) is int and lower <= age <= upper,
+                  f"{prefix} возраст {age} вне [{lower}, {upper}] мс")
+        last = intervals[-1] if intervals else None
+        quality = dict(expected["quality"], min_ms=min(intervals, default=None),
+                       max_ms=max(intervals, default=None), last_ms=last, recent_ms=intervals[-32:],
+                       last_outage_ms=outage)
+        wanted = dict(expected, quality=quality, readings=readings, discarded_after_pause=0,
+                      discarded_after_error=0, source_errors=0, input_fault=False, unsaved_events=0,
+                      sqlite="ready", alarms=dict(speed="inactive", doors="inactive"))
+        for key, value in wanted.items():
+            check(json.dumps(status[key], sort_keys=True) == json.dumps(value, sort_keys=True),
+                  f"{prefix} {key} получено {status[key]}, ожидалось {value}")
+    return check_timing(name, times)
+
+
+def read_snapshot(port):
+    client = http.client.HTTPConnection(HOST, port, timeout=1)
+    try:
+        client.request("GET", "/api/v1/quality")
+        reply = client.getresponse()
+        check(reply.status == 200, f"HTTP {reply.status}")
+        body = reply.read(65537)
+        check(len(body) <= 65536, "ответ больше 64 КиБ")
+        data = json.loads(body)
+        check(isinstance(data, dict) and STATUS_KEYS <= data.keys() and type(data["revision"]) is int
+              and isinstance(data["quality"], dict) and QUALITY_KEYS <= data["quality"].keys()
+              and isinstance(data["rejected"], dict) and set(REASONS) <= data["rejected"].keys(),
+              "неполный снимок диагностики")
+        return data
+    finally:
+        client.close()
+
+
+def free_port(kind):
+    with socket.socket(socket.AF_INET, kind) as sock:
+        sock.bind((HOST, 0))
+        return sock.getsockname()[1]
+
+
+def exercise(binary, steps, case, limit):
+    udp, port = free_port(socket.SOCK_DGRAM), free_port(socket.SOCK_STREAM)
+    case.update(udp=udp, http=port)
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
+               PEREGON_TRACE_BIND="1")
+    if os.name == "nt":
+        env.setdefault("QT_QPA_FONTDIR", str(Path(env["SYSTEMROOT"]) / "Fonts"))
+    with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as out:
+        trace = Path(work) / "panel.log"
+        args = [binary, "--session", str(steps[0]["session"]), "--udp-port", str(udp),
+                "--http-port", str(port), "--database", str(Path(work) / "events.sqlite")]
+        ready = f"PG-READY udp={udp} http={port}".encode()
+        with trace.open("wb") as log, subprocess.Popen(args, env=env, stderr=log) as panel:
+            try:
+                deadline = min(time.monotonic() + 8, limit)
+                while ready not in trace.read_bytes().splitlines():
+                    check(panel.poll() is None and time.monotonic() < deadline,
+                          "панель не открыла оба порта")
+                    time.sleep(0.025)
+                for step in steps:
+                    check(time.monotonic() < limit, "исчерпано время прогона")
+                    observe(step, case["samples"], panel, out, udp, port)
+                check(panel.poll() is None, "панель завершилась преждевременно")
+            finally:
+                if panel.poll() is None:
+                    panel.kill()
+                panel.wait(timeout=5)
+                if ready not in trace.read_bytes().splitlines():
+                    case["panel_log"] = trace.read_bytes()[-2000:].decode(errors="replace")
+
+
+def observe(step, samples, panel, out, udp, port):
+    frame = step["frame"]
+    expected = step["expected"]
+    sent = None
+    if frame is not None:
+        packet = pack_frame(frame, step["session"], Telemetry(420, 60, 0, 480, 3100, frame))
+        if step["corrupt_crc"]:
+            packet = packet[:-1] + bytes([packet[-1] ^ 1])
+        prior = samples[-1]
+        target = (prior["sent_ns"] or prior["observed_ns"]) + step["delay_ms"] * MS
+        time.sleep(max(0, target - time.perf_counter_ns()) / 1e9)
+        sent = time.perf_counter_ns()
+        check(out.sendto(packet, (HOST, udp)) == len(packet), "неполная отправка UDP")
+    sample = dict(sent_ns=sent)
+    samples.append(sample)
+    deadline = time.perf_counter_ns() + (3000 if expected["connection"] == "lost" else 1000) * MS
+    while True:
+        check(panel.poll() is None, "панель завершилась")
+        data = read_snapshot(port)
+        now = time.perf_counter_ns()
+        sample.update(status=data, observed_ns=now)
+        check(now <= deadline, f"нет подтверждения шага {len(samples) - 1} за отведённое время")
+        if (data["connection"] == expected["connection"]
+                and data["accepted_frames"] >= expected["accepted_frames"]
+                and sum(data["rejected"].values()) >= sum(expected["rejected"].values())):
+            check(all(data[k] == expected[k] for k in ("session", "frame", "accepted_frames", "rejected")),
+                  f"шаг {len(samples) - 1}, ожидался сеанс {expected['session']} и кадр "
+                  f"{expected['frame']}, получены {data['session']} и {data['frame']}, "
+                  f"приёмов {data['accepted_frames']}, отказы {data['rejected']}")
+            return
+        time.sleep(0.005 if frame is not None else 0.025)
+
+
+def save_json(path, value):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+    try:
+        temp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def save_csv(path, rows):
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def export(port, directory):
+    data = read_snapshot(port)
+    row = {}
+    for key, value in data.items():
+        if isinstance(value, dict):
+            row.update({f"{key}.{k}": json.dumps(v) for k, v in value.items()})
+        else:
+            row[key] = json.dumps(value)
+    save_csv(directory / "quality.csv", [row])
+    save_json(directory / "quality.json", data)
+
+
+def summary(case):
+    fields = ("name", "passed", "error", "hz", "min_delay_ms", "max_delay_ms", "spread_ms")
+    row = {key: case.get(key) for key in fields}
+    samples = case["samples"]
+    status = samples[-1].get("status", {}) if samples else {}
+    row.update(frame=status.get("frame"), accepted=status.get("accepted_frames"),
+               gaps=status.get("quality", {}).get("gaps"), rejected=json.dumps(status.get("rejected")))
+    return row
+
+
+def run(binary, seed, directory):
+    limit = time.monotonic() + 70
+    plan = make_plan(seed)
+    cases = [dict(name=name, passed=False, error="опыт не завершён", samples=[]) for name in plan]
+    report = dict(seed=seed, passed=False, cases=cases)
+    save_json(directory / "results.json", report)
+    save_csv(directory / "results.csv", [summary(case) for case in cases])
+    save_json(directory / "plan.json", dict(seed=seed, profiles=plan))
+    for case in cases:
+        name = case["name"]
+        steps = plan[name]
+        try:
+            check(time.monotonic() < limit, "исчерпано время прогона")
+            exercise(binary, steps, case, limit)
+            case.update(verify(name, steps, case["samples"]))
+            case.update(passed=True, error="")
+        except (ValueError, TypeError, KeyError, OSError, http.client.HTTPException,
+                subprocess.SubprocessError) as exc:
+            case["error"] = f"{type(exc).__name__} {exc}"
+        print(name, "OK" if case["passed"] else case["error"], flush=True)
+        save_csv(directory / "results.csv", [summary(c) for c in cases])
+        save_json(directory / "results.json", report)
+    report["passed"] = bool(cases) and all(case["passed"] for case in cases)
+    save_json(directory / "results.json", report)
+    return report["passed"]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--panel", type=Path)
+    mode.add_argument("--export-port", type=int)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--seed", type=int, default=38)
+    args = parser.parse_args(argv)
+    try:
+        args.output.mkdir(parents=True, exist_ok=True)
+        if args.export_port is not None:
+            check(1 <= args.export_port <= 65535, "порт вне диапазона")
+            export(args.export_port, args.output)
+            return 0
+        return 0 if run(args.panel.resolve(), args.seed, args.output) else 1
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

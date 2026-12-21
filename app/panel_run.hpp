@@ -42,6 +42,7 @@ public:
 
 private:
     void openInput();
+    void publishHttp();
     void publish(bool updateView = false);
     bool closeRequested();
     void finishClose();

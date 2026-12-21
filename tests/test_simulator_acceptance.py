@@ -270,6 +270,8 @@ class SimulatorAcceptanceTest(unittest.TestCase):
                                             "session", "payload_hex"}}
                             for record in records
                         ])
+            # A failed subTest already reports its session. Never index an incomplete pair.
+            self.assertEqual(len(normalized_runs), 2, f"{name}: expected two complete UDP runs")
             self.assertEqual(normalized_runs[0], normalized_runs[1])
 
 

@@ -1,0 +1,52 @@
+name: Soak
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [trunk]
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.label.name == 'soak' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.8.3'
+      - name: Build uninstrumented Release panel
+        shell: bash
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build --target peregon --parallel 2 2>&1 | tee build/build.log
+          tar -cf build/panel.tar -C build peregon
+      - name: Send and observe 18000 frames over loopback
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+        run: |
+          python3 -m venv "$RUNNER_TEMP/soak"
+          "$RUNNER_TEMP/soak/bin/python" -m pip install --only-binary=:all: --no-deps psutil==7.2.2
+          "$RUNNER_TEMP/soak/bin/python" tools/soak.py --panel build/peregon \
+            --seconds 1800 --output soak-report --seed 38
+      - name: Save panel, samples and verdict
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soak-linux-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            build/build.log
+            build/panel.tar
+            soak-report
+          if-no-files-found: error
+          retention-days: 7

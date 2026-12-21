@@ -79,8 +79,7 @@ void PanelRun::openInput()
     status_.error = source_->errorString();
     if (status_.httpFailed)
         ++status_.revision;
-    if (httpPort_)
-        http_->publish(statusJson(published_, stats_, status_));
+    publishHttp();
     if (!window_.start(model_, status_) ||
         !QObject::connect(window_.scene().rootObject(), SIGNAL(historyAction(QString)),
                           &history_, SLOT(historyAction(QString)))) {
@@ -99,6 +98,14 @@ void PanelRun::openInput()
     }
 }
 
+void PanelRun::publishHttp()
+{
+    if (httpPort_) {
+        const auto json = statusJson(published_, stats_, status_);
+        http_->publish(json, qualityJson(json, status_.quality));
+    }
+}
+
 void PanelRun::publish(bool updateView)
 {
     const auto &storage = history_.status();
@@ -109,8 +116,8 @@ void PanelRun::publish(bool updateView)
             stats_ = loop_->stats();
         ++status_.revision;
         status_.storage = storage;
-        if (httpPort_)
-            http_->publish(statusJson(published_, stats_, status_));
+        status_.quality = model_.quality();
+        publishHttp();
     } else if (!updateView) {
         return;
     }

@@ -112,7 +112,12 @@ void protocol()
 {
     Fixture f;
     CHECK(exchange(f.port, get).startsWith("HTTP/1.1 503 "));
-    f.server.publish(first);
+    const QByteArray quality = "GET /api/v1/quality HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    CHECK(exchange(f.port, quality).startsWith("HTTP/1.1 503 "));
+    CHECK(exchange(f.port, "POST /api/v1/quality HTTP/1.0\r\n\r\n").startsWith("HTTP/1.1 405 "));
+    const QByteArray extended = R"({"revision":1,"age_ms":85,"quality":{"intervals":2}})";
+    f.server.publish(first, extended);
+    checkBody(exchange(f.port, quality), extended);
     const auto response = exchange(f.port, get);
     checkBody(response, first);
     CHECK(exchange(f.port, "GET /history HTTP/1.0\r\n\r\n").startsWith("HTTP/1.1 404 "));
@@ -132,6 +137,7 @@ void protocol()
     f.server.publish(second);
     CHECK(split.write("\r\n") == 2);
     checkBody(finish(split), second);
+    CHECK(exchange(f.port, quality).startsWith("HTTP/1.1 503 "));
 }
 
 void simultaneousRevisions()

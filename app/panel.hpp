@@ -15,6 +15,7 @@ struct PanelSourceStatus {
     StorageStatus storage;
     QString httpStatus{QStringLiteral("Отключено")};
     bool httpFailed{};
+    peregon::LinkQuality quality{};
 };
 
 [[nodiscard]] bool load_panel(QQuickView &view, const peregon::TripSnapshot &snapshot,

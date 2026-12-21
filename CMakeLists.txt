@@ -230,3 +230,34 @@ if(BUILD_TESTING AND PEREGON_WITH_GTEST)
     target_link_libraries(link_quality_test PRIVATE peregon_decoder peregon_model GTest::gtest_main)
     gtest_discover_tests(link_quality_test DISCOVERY_MODE PRE_TEST TEST_PREFIX "quality.")
 endif()
+
+if(BUILD_TESTING AND PEREGON_WITH_QT)
+    add_executable(quality_panel_test tests/quality_panel_test.cpp)
+    target_link_libraries(quality_panel_test PRIVATE peregon_panel Qt6::Test)
+    add_test(NAME panel.quality COMMAND quality_panel_test)
+    set_tests_properties(panel.quality PROPERTIES TIMEOUT 60
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=1")
+    if(WIN32)
+        set_property(TEST panel.quality APPEND PROPERTY ENVIRONMENT "QT_QPA_FONTDIR=${system_fonts}")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    foreach(tool IN ITEMS fault_lab soak)
+        string(REPLACE "_lab" "" suite "${tool}")
+        add_test(NAME ${suite}.validators
+            COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests -p test_${tool}.py
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+        set_tests_properties(${suite}.validators PROPERTIES TIMEOUT 30)
+    endforeach()
+    if(PEREGON_WITH_QT)
+        add_test(NAME fault.lab
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/fault_lab.py
+                --panel $<TARGET_FILE:peregon> --seed 38 --output ${CMAKE_CURRENT_BINARY_DIR}/fault-report)
+        set_tests_properties(fault.lab PROPERTIES TIMEOUT 120 LABELS integration
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=1")
+        if(WIN32)
+            set_property(TEST fault.lab APPEND PROPERTY ENVIRONMENT "QT_QPA_FONTDIR=${system_fonts}")
+        endif()
+    endif()
+endif()

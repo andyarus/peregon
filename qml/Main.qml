@@ -295,6 +295,66 @@ Rectangle {
         }
     }
 
+    component QualityGroup: Rectangle {
+        id: group
+        required property string heading
+        required property var entries
+        property bool saturated: false
+        color: window.cardColor
+        border.color: window.lineColor
+        radius: 7
+        readonly property bool spacious: height > 320 && width > 340
+        readonly property real pitch: (height - 16) / (entries.length + 2)
+        Label {
+            x: 12; y: 8
+            text: group.heading
+            font.pixelSize: group.spacious ? 20 : 16
+            font.bold: true
+        }
+        Repeater {
+            model: group.entries.length
+            Item {
+                id: entry
+                required property int index
+                readonly property var field: group.entries[index]
+                readonly property bool summary: index === group.entries.length - 1
+                x: 12; y: 8 + (index + 1) * group.pitch
+                width: group.width - 24
+                height: group.pitch
+                Rectangle {
+                    visible: group.spacious
+                    y: -14
+                    width: parent.width; height: 1
+                    color: window.lineColor
+                }
+                Label {
+                    text: entry.field[3] && entry.field[2].length > 9 ? entry.field[3] : entry.field[1]
+                    color: window.mutedColor
+                    font.pixelSize: group.spacious ? 18 : 14
+                }
+                Label {
+                    objectName: "quality" + entry.field[0]
+                    anchors.right: parent.right
+                    y: entry.summary ? Math.min(38, group.pitch) : 0
+                    text: entry.field[2]
+                    color: entry.summary ? window.accentColor : window.textColor
+                    font.pixelSize: entry.summary ? (group.spacious ? 24 : 16) : (group.spacious ? 18 : 14)
+                    font.bold: entry.summary && text.length < 16
+                }
+            }
+        }
+        Label {
+            objectName: "qualitySaturated"
+            visible: group.saturated
+            anchors.right: parent.right
+            anchors.rightMargin: 12
+            y: 8 + group.entries.length * group.pitch
+            text: "Насыщение"
+            font.pixelSize: 14
+            color: window.warningColor
+        }
+    }
+
     component AlarmChip: Rectangle {
         id: alarm
         required property string key
@@ -443,6 +503,7 @@ Rectangle {
                 font.pixelSize: 16
             }
             Label {
+                objectName: "age"
                 x: 18
                 y: parent.height - 40
                 text: "Возраст " + window.snapshot.age + " мс"
@@ -617,7 +678,7 @@ Rectangle {
                 objectName: "toggleJournal"
                 anchors.right: parent.right
                 width: 180; height: 32
-                label: window.journalOpen ? "Закрыть журнал" : "Открыть журнал"
+                label: window.journalOpen ? "Качество связи" : "Открыть журнал"
                 onActivated: window.journalOpen = !window.journalOpen
             }
             Label {
@@ -766,6 +827,129 @@ Rectangle {
                                 font.pixelSize: 14
                             }
                         }
+                    }
+                }
+            }
+            Loader {
+                active: window.diagnostics && !window.journalOpen && !window.shuttingDown
+                x: journal.x; y: services.y
+                width: details.width - x
+                height: services.height
+                sourceComponent: Item {
+                    id: qualityPanel
+                    objectName: "qualityPanel"
+                    readonly property var dataSet: window.snapshot.quality
+                    Rectangle {
+                        id: chart
+                        width: Math.floor(qualityPanel.width * 0.32)
+                        height: parent.height
+                        color: window.cardColor
+                        border.color: window.lineColor
+                        radius: 7
+                        readonly property var samples: Array.from(qualityPanel.dataSet.recent)
+                        readonly property real maximum: Math.max(0, ...samples)
+                        Label {
+                            x: 12; y: 8
+                            text: "Интервалы, мс"
+                            font.bold: true
+                            font.pixelSize: 16
+                        }
+                        Label {
+                            objectName: "qualityWindow"
+                            anchors.right: parent.right
+                            anchors.rightMargin: 12
+                            y: 9
+                            text: chart.samples.length + " / 32"
+                            color: window.accentColor
+                            font.pixelSize: 14
+                        }
+                        Label {
+                            objectName: "qualityEmpty"
+                            anchors.centerIn: parent
+                            visible: !chart.samples.length
+                            text: "Пока нет интервалов"
+                            color: window.mutedColor
+                            font.pixelSize: 14
+                        }
+                        Label {
+                            x: 12; y: 34
+                            visible: chart.samples.length > 0
+                            text: "Пик  " + chart.maximum + " мс"
+                            color: window.mutedColor
+                            font.pixelSize: 14
+                        }
+                        Item {
+                            id: plot
+                            visible: chart.samples.length > 0
+                            x: 12; y: 58
+                            width: chart.width - 24
+                            height: chart.height - y - 35
+                            readonly property real pitch: width / 32
+                            Repeater {
+                                model: 3
+                                Rectangle {
+                                    required property int index
+                                    y: index * plot.height / 2
+                                    width: plot.width; height: 1
+                                    color: window.lineColor
+                                }
+                            }
+                            Repeater {
+                                model: chart.samples.length
+                                Rectangle {
+                                    required property int index
+                                    objectName: "qualityBar" + index
+                                    readonly property string sample: chart.samples[index] ?? "0"
+                                    x: (32 - chart.samples.length + index) * plot.pitch
+                                    width: plot.pitch - 2
+                                    anchors.bottom: parent.bottom
+                                    height: 3 + (plot.height - 3) * Number(sample) / Math.max(1, chart.maximum)
+                                    color: index === chart.samples.length - 1 ? window.textColor : window.accentColor
+                                }
+                            }
+                            Label {
+                                anchors.top: parent.bottom
+                                anchors.topMargin: 6
+                                text: "Раньше"
+                                color: window.mutedColor
+                                font.pixelSize: 14
+                            }
+                            Label {
+                                anchors.top: parent.bottom
+                                anchors.topMargin: 6
+                                anchors.right: parent.right
+                                text: "Последний"
+                                font.pixelSize: 14
+                            }
+                        }
+                    }
+                    QualityGroup {
+                        id: totals
+                        x: chart.width + 10
+                        width: Math.floor(qualityPanel.width * 0.32)
+                        height: parent.height
+                        heading: "За весь запуск"
+                        saturated: qualityPanel.dataSet.saturated
+                        entries: [
+                            ["Intervals", "Интервалов", qualityPanel.dataSet.intervals],
+                            ["Min", "Минимум, мс", qualityPanel.dataSet.min, "Мин., мс"],
+                            ["Max", "Максимум, мс", qualityPanel.dataSet.max, "Макс., мс"],
+                            ["Last", "Последний, мс", qualityPanel.dataSet.last, "Посл., мс"],
+                            ["Gaps", saturated ? "Пропуски" : "Пропуски номеров", qualityPanel.dataSet.gaps]
+                        ]
+                    }
+                    QualityGroup {
+                        x: totals.x + totals.width + 10
+                        width: parent.width - x
+                        height: parent.height
+                        heading: "Обрывы связи"
+                        entries: [
+                            ["Outages", "Обрывов", qualityPanel.dataSet.outages],
+                            ["Recoveries", "Восстановлений", qualityPanel.dataSet.recoveries],
+                            ["LostFrame", "До обрыва, №", qualityPanel.dataSet.lostFrame],
+                            ["RestoredFrame", "Возврат, №", qualityPanel.dataSet.restoredFrame],
+                            ["LastOutage", "Завершённый обрыв, мс", qualityPanel.dataSet.lastOutage]
+                        ]
                     }
                 }
             }

@@ -1,5 +1,6 @@
 #include "status_json.hpp"
 
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 
@@ -60,4 +61,27 @@ QByteArray statusJson(const peregon::TripSnapshot &trip, const peregon::InputSta
         {"sqlite", storage},
     };
     return QJsonDocument(document).toJson(QJsonDocument::Compact);
+}
+
+QByteArray qualityJson(const QByteArray &status, const peregon::LinkQuality &quality)
+{
+    const auto nullable = [](auto number) {
+        return number ? QJsonValue(qint64(*number)) : QJsonValue(QJsonValue::Null);
+    };
+    QJsonArray recent;
+    for (const auto interval : quality.recent_ms)
+        recent.append(qint64(interval));
+    const QJsonObject metrics{
+        {"gaps", qint64(quality.gaps)}, {"gaps_saturated", quality.gaps_saturated},
+        {"intervals", qint64(quality.intervals)}, {"recent_ms", recent},
+        {"min_ms", nullable(quality.min_ms)}, {"max_ms", nullable(quality.max_ms)},
+        {"last_ms", nullable(quality.last_ms)}, {"outages", qint64(quality.outages)},
+        {"recoveries", qint64(quality.recoveries)},
+        {"last_outage_ms", nullable(quality.last_outage_ms)},
+        {"last_lost_frame", nullable(quality.last_lost_frame)},
+        {"last_restored_frame", nullable(quality.last_restored_frame)},
+    };
+    // statusJson always returns a non-empty compact object. Reuse its encoded fields.
+    return status.chopped(1) + ",\"quality\":" + QJsonDocument(metrics).toJson(QJsonDocument::Compact)
+        + '}';
 }

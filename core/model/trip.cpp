@@ -55,6 +55,8 @@ void TripModel::advance(InputTime time)
     if (snapshot_.connection != Connection::live || *snapshot_.age < freshness_limit)
         return;
 
+    ++quality_.outages;
+    quality_.last_lost_frame = snapshot_.frame_number;
     snapshot_.connection = Connection::lost;
     if (snapshot_.doors_alarm == Alarm::active) snapshot_.doors_alarm = Alarm::unconfirmed;
     if (snapshot_.speed_alarm == Alarm::active) snapshot_.speed_alarm = Alarm::unconfirmed;
@@ -108,8 +110,16 @@ IngestResult TripModel::ingest(const TelemetryInput &input, InputTime read_at)
             ++snapshot_.rejected.old_or_ambiguous;
             return IngestResult::old_or_ambiguous;
         }
-    }
 
+        // advance() measured the previous frame's age before admission.
+        quality_.addGaps(difference - 1u);
+        quality_.addInterval(snapshot_.age->count());
+        if (snapshot_.connection == Connection::lost) {
+            ++quality_.recoveries;
+            quality_.last_outage_ms = snapshot_.age->count() - freshness_limit.count();
+            quality_.last_restored_frame = frame_number;
+        }
+    }
     snapshot_.frame_number = frame_number;
     snapshot_.speed_tenths_kmh = static_cast<std::uint16_t>(*input.speed_tenths_kmh);
     snapshot_.speed_limit_kmh = static_cast<std::uint16_t>(*input.speed_limit_kmh);

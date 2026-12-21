@@ -1,5 +1,6 @@
 #pragma once
 
+#include "quality.hpp"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -131,6 +132,7 @@ public:
     [[nodiscard]] IngestResult reject(InputFailure failure, InputTime read_at);
     // Working state on the model thread. Observers must take copies.
     [[nodiscard]] const TripSnapshot &snapshot() const noexcept;
+    [[nodiscard]] const LinkQuality &quality() const noexcept { return quality_; }
     [[nodiscard]] const std::deque<Event> &journal() const noexcept { return journal_; }
     [[nodiscard]] std::optional<InputTime> lastAccepted() const noexcept { return last_accepted_; }
 
@@ -139,6 +141,7 @@ private:
     void updateAlarm(Alarm &state, bool enabled, EventType on, EventType off);
 
     TripSnapshot snapshot_;
+    LinkQuality quality_;
     RunId run_id_;
     std::function<UtcTime()> utc_;
     std::optional<InputTime> last_accepted_;

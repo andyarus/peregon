@@ -237,6 +237,9 @@ if(BUILD_TESTING AND PEREGON_WITH_QT)
     add_test(NAME panel.quality COMMAND quality_panel_test)
     set_tests_properties(panel.quality PROPERTIES TIMEOUT 60
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=1")
+    set_property(TEST panel.quality APPEND PROPERTY ENVIRONMENT
+        "PEREGON_TEST_PYTHON=${Python3_EXECUTABLE}"
+        "PEREGON_TEST_EXPORT=${CMAKE_CURRENT_SOURCE_DIR}/tests/quality_export.py")
     if(WIN32)
         set_property(TEST panel.quality APPEND PROPERTY ENVIRONMENT "QT_QPA_FONTDIR=${system_fonts}")
     endif()

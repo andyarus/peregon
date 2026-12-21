@@ -31,6 +31,11 @@ def check(ok, message):
         raise ValueError(message)
 
 
+def same_json(actual, expected):
+    # В Python False == 0 == 0.0, в снимке различаем типы значений.
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
 def make_plan(seed):
     """Исход каждой посылки задан в сценарии, независимо от решения приёмника."""
     rng = random.Random(seed)
@@ -136,19 +141,76 @@ def check_timing(name, times_ms):
     return dict(hz=rate, min_delay_ms=min(delays), max_delay_ms=max(delays), spread_ms=spread)
 
 
+def check_elapsed(previous_send, previous_age, status, observed, prefix):
+    # Интервал и новый возраст округлены вниз. Их сумма не может
+    # превысить всё время от отправки предыдущего принятого кадра.
+    interval = status["quality"]["last_ms"]
+    age = status["age_ms"]
+    elapsed = (observed - previous_send) // MS
+    check(type(interval) is int and type(age) is int and type(previous_age) is int
+          and 0 <= previous_age <= interval and 0 <= age <= elapsed - interval,
+          f"{prefix} прежний возраст {previous_age}, интервал {interval}, "
+          f"новый возраст {age}, прошло не более {elapsed} мс")
+
+
+def receipt_window(window, sample, admitted, prior, prefix):
+    """Возможные моменты чтения последнего принятого пакета, в нс, включая границы."""
+    sent, observed = sample["sent_ns"], sample["observed_ns"]
+    status = sample["status"]
+    age = status["age_ms"]
+    check(type(age) is int and age >= 0, f"{prefix} неверный возраст")
+    if window is not None:
+        earliest, latest = window
+        prior_age = prior["status"]["age_ms"]
+        after = sent if sent is not None else prior["observed_ns"]
+        for at, tick in sample.get("ticks", []):
+            check(type(tick) is int and prior_age < tick and type(at) is int
+                  and after <= at <= observed and (prior_age >= 1500 or tick < 1500),
+                  f"{prefix} неверный тик")
+            latest = min(latest, at - tick * MS)
+            after, prior_age = at, tick
+        check(earliest <= latest, f"{prefix} противоречивые тики")
+    if admitted:
+        if window is None:
+            earliest, latest = sent, observed
+        else:
+            interval = status["quality"]["last_ms"]
+            floor = sample.get("prior_age_ms", prior_age)
+            check(type(floor) is int and type(interval) is int and prior_age <= floor <= interval,
+                  f"{prefix} интервал меньше наблюдавшегося возраста")
+            # При округлении вниз d миллисекунд означает [d, d + 1).
+            earliest = max(sent, earliest + interval * MS)
+            latest += (interval + 1) * MS - 1
+    else:
+        check(window is not None and age >= prior_age, f"{prefix} возраст уменьшился")
+        if sent is not None:
+            # Отказ зарегистрирован не раньше отправки отклонённого пакета.
+            earliest = max(earliest, sent - (age + 1) * MS + 1)
+    latest = min(latest, observed - age * MS)
+    check(earliest <= latest, f"{prefix} нет допустимого времени приёма")
+    return earliest, latest
+
+
 def verify(name, steps, samples):
     check(steps and len(samples) == len(steps), "неполный набор наблюдений")
-    previous = outage = None
+    window = outage = None
     intervals = []
     times = []
     for index, (step, sample) in enumerate(zip(steps, samples)):
         expected, status = step["expected"], sample["status"]
         sent, observed = sample["sent_ns"], sample["observed_ns"]
         prefix = f"{name}[{index}]"
+        check(type(observed) is int and observed >= 0 and
+              (not index or observed >= samples[index - 1]["observed_ns"]),
+              f"{prefix} нарушен порядок наблюдений")
         if step["frame"] is not None:
-            check(samples[index - 1]["observed_ns"] <= sent <= observed,
+            check(type(sent) is int and samples[index - 1]["observed_ns"] <= sent <= observed,
                   f"{prefix} нарушен порядок отправок и наблюдений")
             times.append(sent / MS)
+        else:
+            check(sent is None, f"{prefix} лишняя отправка")
+        check(type(status["revision"]) is int and status["revision"] >= 0,
+              f"{prefix} неверная ревизия")
         if index:
             check(status["revision"] > samples[index - 1]["status"]["revision"],
                   f"{prefix} ревизия не сменилась")
@@ -156,30 +218,22 @@ def verify(name, steps, samples):
         readings = None if state != "live" else dict(
             speed_tenths_kmh=420, speed_limit_kmh=60, effort_percent=0, pressure_kpa=480,
             voltage_v=3100, distance_m=expected["frame"], doors_open=False)
-        if expected["accepted_frames"] > (len(intervals) + 1 if previous else 0):
-            if previous:
-                # Время приёма лежит между отправкой и получением ответа HTTP.
-                low = (sent - previous["observed_ns"]) // MS
-                high = (observed - previous["sent_ns"]) // MS
-                actual = status["quality"]["last_ms"]
-                check(type(actual) is int and low <= actual <= high,
-                      f"{prefix} интервал {actual} вне [{low}, {high}] мс")
-                intervals.append(actual)
-                if steps[index - 1]["expected"]["connection"] == "lost":
-                    check(actual >= 1500, f"{prefix} преждевременное восстановление")
-                    outage = actual - 1500
-            previous = sample
         age = status["age_ms"]
         if state == "waiting":
             check(age is None, f"{prefix} неожиданный возраст")
         else:
-            # Новый отказ обязан сохранить возраст предыдущего принятого кадра.
-            lower = 1500 if state == "lost" else max(0, (sent - previous["observed_ns"]) // MS)
-            upper = (observed - previous["sent_ns"]) // MS
-            if state == "live":
-                upper = min(1499, upper)
-            check(type(age) is int and lower <= age <= upper,
-                  f"{prefix} возраст {age} вне [{lower}, {upper}] мс")
+            prior = samples[index - 1]["status"]
+            admitted = expected["accepted_frames"] > prior["accepted_frames"]
+            window = receipt_window(window, sample, admitted, samples[index - 1], prefix)
+            check((age >= 1500) == (state == "lost"), f"{prefix} возраст не соответствует связи")
+            if admitted and prior["accepted_frames"]:
+                actual = status["quality"]["last_ms"]
+                # На границе потеря и возврат могут попасть в один ответ live.
+                check((actual >= 1500) == (prior["connection"] == "lost"),
+                      f"{prefix} интервал {actual} мс не соответствует плану обрывов")
+                intervals.append(actual)
+                if prior["connection"] == "lost":
+                    outage = actual - 1500
         last = intervals[-1] if intervals else None
         quality = dict(expected["quality"], min_ms=min(intervals, default=None),
                        max_ms=max(intervals, default=None), last_ms=last, recent_ms=intervals[-32:],
@@ -188,7 +242,7 @@ def verify(name, steps, samples):
                       discarded_after_error=0, source_errors=0, input_fault=False, unsaved_events=0,
                       sqlite="ready", alarms=dict(speed="inactive", doors="inactive"))
         for key, value in wanted.items():
-            check(json.dumps(status[key], sort_keys=True) == json.dumps(value, sort_keys=True),
+            check(same_json(status[key], value),
                   f"{prefix} {key} получено {status[key]}, ожидалось {value}")
     return check_timing(name, times)
 
@@ -248,9 +302,35 @@ def exercise(binary, steps, case, limit):
                     case["panel_log"] = trace.read_bytes()[-2000:].decode(errors="replace")
 
 
+def accepted_send(samples, count):
+    return next(s["sent_ns"] for s in samples if s["status"]["accepted_frames"] == count)
+
+
+def is_retry(previous, data, samples, now, prefix):
+    # До обработки UDP или наступления таймаута допустим лишь прежний снимок
+    # с возможным обновлением возраста и ревизии по таймеру.
+    age, revision = data["age_ms"], data["revision"]
+    if not same_json(data, dict(previous, age_ms=age, revision=revision)):
+        return False
+    check(revision >= previous["revision"], f"{prefix} ревизия уменьшилась")
+    if revision == previous["revision"]:
+        check(same_json(age, previous["age_ms"]), f"{prefix} неожиданное изменение возраста")
+        return True
+    check(previous["age_ms"] is not None, f"{prefix} новая ревизия без изменения данных")
+    # Отказы и обрыв не сдвигают начало отсчёта от последнего принятого кадра.
+    upper = (now - accepted_send(samples, data["accepted_frames"])) // MS
+    if data["connection"] == "live":
+        upper = min(1499, upper)
+    check(type(age) is int and previous["age_ms"] < age <= upper,
+          f"{prefix} недопустимый возраст {age} мс при повторном опросе")
+    return True
+
+
 def observe(step, samples, panel, out, udp, port):
     frame = step["frame"]
     expected = step["expected"]
+    previous = samples[-1]["status"] if samples else None
+    prefix = f"шаг {len(samples)}"
     sent = None
     if frame is not None:
         packet = pack_frame(frame, step["session"], Telemetry(420, 60, 0, 480, 3100, frame))
@@ -269,16 +349,25 @@ def observe(step, samples, panel, out, udp, port):
         data = read_snapshot(port)
         now = time.perf_counter_ns()
         sample.update(status=data, observed_ns=now)
-        check(now <= deadline, f"нет подтверждения шага {len(samples) - 1} за отведённое время")
-        if (data["connection"] == expected["connection"]
-                and data["accepted_frames"] >= expected["accepted_frames"]
-                and sum(data["rejected"].values()) >= sum(expected["rejected"].values())):
-            check(all(data[k] == expected[k] for k in ("session", "frame", "accepted_frames", "rejected")),
-                  f"шаг {len(samples) - 1}, ожидался сеанс {expected['session']} и кадр "
-                  f"{expected['frame']}, получены {data['session']} и {data['frame']}, "
-                  f"приёмов {data['accepted_frames']}, отказы {data['rejected']}")
-            return
+        check(now <= deadline, f"{prefix} нет подтверждения за отведённое время")
+        if previous is None or not is_retry(previous, data, samples, now, prefix):
+            break
+        if data["age_ms"] != previous["age_ms"]:
+            sample.setdefault("ticks", []).append([now, data["age_ms"]])
+        previous = data
         time.sleep(0.005 if frame is not None else 0.025)
+    for key in ("session", "frame", "connection", "accepted_frames", "rejected"):
+        check(same_json(data[key], expected[key]),
+              f"{prefix} {key} получено {data[key]}, ожидалось {expected[key]}")
+    if previous is not None:
+        check(data["revision"] > previous["revision"], f"{prefix} ревизия не сменилась")
+        if data["accepted_frames"] == previous["accepted_frames"]:
+            check(type(data["age_ms"]) is int and data["age_ms"] >= previous["age_ms"],
+                  f"{prefix} недопустимый возраст {data['age_ms']} мс")
+        elif previous["accepted_frames"]:
+            sample["prior_age_ms"] = previous["age_ms"]
+            start = accepted_send(samples, previous["accepted_frames"])
+            check_elapsed(start, sample["prior_age_ms"], data, now, prefix)
 
 
 def save_json(path, value):

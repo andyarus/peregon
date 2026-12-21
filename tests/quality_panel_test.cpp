@@ -1,5 +1,5 @@
-// T-24: exercise the real QML view with fixed readings and no HTTP service.
-#include "panel.hpp"
+// T-24: real UDP, QML, optional HTTP and export at fixed input times.
+#include "panel_run.hpp"
 #include "status_json.hpp"
 
 #include <QDir>
@@ -9,9 +9,13 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QQuickItem>
 #include <QQuickView>
+#include <QTemporaryDir>
 #include <QTest>
+#include <QUdpSocket>
+#include <QtEndian>
 
 #include <cstdio>
 #include <cstdlib>
@@ -55,26 +59,121 @@ void inspect(QQuickItem *item, const QRectF &area, QList<QRectF> &boxes) {
         inspect(child, area, boxes);
 }
 
-void testPanel(QSize size, bool day, const QString &directory) {
+QByteArray packet(quint32 number) {
+    // Session 1, 55.0 km/h, 60 km/h limit, 25% effort, 480 kPa, 3100 V, 100 m.
+    auto wire = QByteArray::fromHex("50470100000000000226003c001901e00c1c006400010000");
+    qToBigEndian(number, wire.data() + 4);
+    quint16 crc = 0xffff;
+    for (int i = 0; i < 22; ++i) {
+        crc ^= quint8(wire[i]) << 8;
+        for (int bit = 0; bit < 8; ++bit)
+            crc = quint16((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
+    }
+    qToBigEndian(crc, wire.data() + 22);
+    return wire;
+}
+
+QJsonObject exported(quint16 port) {
+    // The HTTP server has its own thread. No GUI publication or clock change
+    // can intervene while Python checks both GETs and reads back the export.
+    QProcess client;
+    client.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+#ifdef Q_OS_WIN
+    const auto python = qEnvironmentVariable("PEREGON_TEST_PYTHON", "python");
+#else
+    const auto python = qEnvironmentVariable("PEREGON_TEST_PYTHON", "python3");
+#endif
+    const auto script = qEnvironmentVariable("PEREGON_TEST_EXPORT", "tests/quality_export.py");
+    client.start(python, {script, QString::number(port)});
+    CHECK(client.waitForFinished(10000));
+    CHECK(client.exitStatus() == QProcess::NormalExit && client.exitCode() == 0);
+    const auto data = QJsonDocument::fromJson(client.readAllStandardOutput());
+    CHECK(data.isObject());
+    return data.object();
+}
+
+// Independent of the decoder, model and JSON encoders. All non-empty
+// checkpoints follow the five CRC errors between frame UINT32_MAX and frame 0.
+QJsonObject expectedStatus(qint64 revision, int count, quint32 frame, int age) {
+    const bool lost = age >= 1500;
+    const auto null = QJsonValue(QJsonValue::Null);
+    QJsonValue readings = null;
+    if (count && !lost)
+        readings =
+            QJsonObject{{"speed_tenths_kmh", 550}, {"speed_limit_kmh", 60}, {"effort_percent", 25},
+                        {"pressure_kpa", 480},     {"voltage_v", 3100},     {"distance_m", 100},
+                        {"doors_open", false}};
+    const QJsonObject rejected{{"length", 0},  {"signature", 0},       {"version", 0},
+                               {"flags", 0},   {"crc", count ? 5 : 0}, {"range", 0},
+                               {"session", 0}, {"duplicate", 0},       {"old_or_ambiguous", 0}};
+    return {{"revision", revision},
+            {"session", 1},
+            {"connection", !count ? "waiting"
+                           : lost ? "lost"
+                                  : "live"},
+            {"frame", count ? QJsonValue(qint64(frame)) : null},
+            {"age_ms", count ? QJsonValue(age) : null},
+            {"accepted_frames", count},
+            {"rejected", rejected},
+            {"readings", readings},
+            {"alarms", QJsonObject{{"doors", "inactive"}, {"speed", "inactive"}}},
+            {"discarded_after_pause", 0},
+            {"source_errors", 0},
+            {"discarded_after_error", 0},
+            {"input_fault", false},
+            {"unsaved_events", 0},
+            {"sqlite", "ready"}};
+}
+
+void testPanel(QSize size, bool day, const QString &directory, bool http) {
     scenario = QString("%1x%2-%3").arg(size.width()).arg(size.height()).arg(day ? "day" : "night");
-    QQuickView view;
-    PanelSourceStatus source;
-    source.open = true;
-    source.storage.history = {{"available", true}, {"open", false}};
+    if (http)
+        scenario += "-http";
     using namespace std::chrono_literals;
-    peregon::TripModel model(1, {1}, [] { return peregon::UtcTime{}; });
+    QTemporaryDir work;
+    CHECK(work.isValid());
     peregon::InputTime time{};
-    const auto send = [&](std::uint32_t number, std::chrono::milliseconds delay) {
-        time += delay;
-        CHECK(model.ingest({number, 1, 550, 60, 25, 480, 3100, 100, false}, time) ==
-              peregon::IngestResult::accepted);
+    peregon::TripSnapshot shown{};
+    peregon::InputStats stats{};
+    PanelSourceStatus source;
+    int saved = 0;
+    PanelRun run(
+        1, {1}, work.filePath("events.sqlite"), 0, {}, [&] { return time; },
+        http ? std::optional<quint16>(0) : std::nullopt);
+    run.onWrite([&](const auto &, bool acknowledged) {
+        if (acknowledged)
+            ++saved;
+    });
+    auto &window = run.window();
+    auto &view = window.scene();
+    window.presentedState = [&](const auto &trip, const auto &input, const auto &status) {
+        shown = trip;
+        stats = input;
+        source = status;
     };
-    CHECK(load_panel(view, model.snapshot(), {}, source));
-    view.resize(size);
-    view.show();
-    CHECK(QTest::qWaitForWindowExposed(&view));
-    QGuiApplication::sync();
+    window.resize(size);
+    run.start();
+    CHECK(QTest::qWaitFor([&] { return window.transfers() > 0; }));
+    CHECK(run.port() && source.open && source.storage.history.value("available").toBool());
+    CHECK(bool(run.httpServer()) == http && bool(run.httpPort()) == http);
     CHECK(view.rootObject()->size() == QSizeF(size));
+
+    QUdpSocket sender;
+    const auto send = [&](quint32 number, std::chrono::milliseconds delay, bool corrupt = false) {
+        time += delay;
+        auto bytes = packet(number);
+        if (corrupt)
+            bytes[23] ^= 1;
+        const auto accepted = shown.accepted_frames;
+        const auto rejected = shown.rejected.crc;
+        CHECK(sender.writeDatagram(bytes, QHostAddress::LocalHost, run.port()) == bytes.size());
+        CHECK(QTest::qWaitFor([&] {
+            return shown.accepted_frames == accepted + !corrupt &&
+                   shown.rejected.crc == rejected + corrupt;
+        }));
+        if (!corrupt)
+            CHECK(shown.frame_number == number && shown.age == 0ms && stats.last_accepted == time);
+    };
     const auto find = [&](const QString &name) { return findVisible(view.rootObject(), name); };
     const auto item = [&](const QString &name) {
         auto *found = find(name);
@@ -86,7 +185,7 @@ void testPanel(QSize size, bool day, const QString &directory) {
     const auto click = [&](const QString &name) {
         auto *target = item(name);
         CHECK(target->isEnabled());
-        QTest::mouseClick(&view, Qt::LeftButton, Qt::NoModifier,
+        QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier,
                           target->mapToScene(target->boundingRect().center()).toPoint());
         QCoreApplication::processEvents();
     };
@@ -103,20 +202,58 @@ void testPanel(QSize size, bool day, const QString &directory) {
                          {"last_lost_frame", QJsonValue::Null},
                          {"last_restored_frame", QJsonValue::Null},
                          {"recent_ms", QJsonArray{}}};
-    const auto render = [&](const QString &state) {
-        ++source.revision;
-        update_panel(view, model.snapshot(), {}, source, model.journal());
-        QCoreApplication::processEvents();
+    qint64 previousRevision = -1;
+    const auto render = [&](const QString &state, int count, quint32 frame, int age) {
+        const auto before = window.transfers();
+        window.requestUpdate();
+        CHECK(QTest::qWaitFor([&] { return window.transfers() > before; }));
         auto image = view.grabWindow();
         CHECK(image.size() == size);
         CHECK(view.rootObject()->property("dayTheme").toBool() == day);
-        const auto status = statusJson(model.snapshot(), {}, source);
-        auto full = QJsonDocument::fromJson(qualityJson(status, source.quality)).object();
-        CHECK(full.take("quality").toObject() == expected);
-        CHECK(full == QJsonDocument::fromJson(status).object());
-        CHECK(full.value("revision").toInteger() == qint64(source.revision));
+        CHECK(!source.storage.unsaved);
+        const auto revision = qint64(source.revision);
+        CHECK(revision > previousRevision);
+        previousRevision = revision;
+        auto full = expectedStatus(revision, count, frame, age);
+        const auto connection = full.value("connection").toString();
+        CHECK(text("status") == (connection == "waiting" ? "Ожидание данных"
+                                 : connection == "lost"  ? "Нет связи"
+                                                         : "На связи"));
+        CHECK(text("session") == "Сеанс 1");
+        const auto number = [](QJsonValue value) {
+            return value.isNull() ? QStringLiteral("—") : QString::number(value.toInteger());
+        };
+        CHECK(text("frame") == number(full.value("frame")));
+        CHECK(text("age") == QString("Возраст %1 мс").arg(number(full.value("age_ms"))));
+        CHECK(text("accepted") ==
+              QString("Принято кадров: %1").arg(number(full.value("accepted_frames"))));
+        CHECK(text("counterCRC") == number(full.value("rejected").toObject().value("crc")));
+        CHECK(text("qualityGaps") == number(expected.value("gaps")));
+        CHECK(text("qualityIntervals") == number(expected.value("intervals")));
+        CHECK(text("qualityMin") == number(expected.value("min_ms")));
+        CHECK(text("qualityMax") == number(expected.value("max_ms")));
+        CHECK(text("qualityLast") == number(expected.value("last_ms")));
+        CHECK(text("qualityOutages") == number(expected.value("outages")));
+        CHECK(text("qualityRecoveries") == number(expected.value("recoveries")));
+        CHECK(text("qualityLostFrame") == number(expected.value("last_lost_frame")));
+        CHECK(text("qualityRestoredFrame") == number(expected.value("last_restored_frame")));
+        CHECK(text("qualityLastOutage") == number(expected.value("last_outage_ms")));
+        CHECK(bool(find("qualitySaturated")) == expected.value("gaps_saturated").toBool());
+        const auto recent = expected.value("recent_ms").toArray();
+        CHECK(text("qualityWindow") == QString("%1 / 32").arg(recent.size()));
+        CHECK(bool(find("qualityEmpty")) == recent.isEmpty());
+        for (qsizetype i = 0; i < recent.size(); ++i)
+            CHECK(item(QString("qualityBar%1").arg(i))->property("sample").toString() ==
+                  number(recent[i]));
+        CHECK(!find(QString("qualityBar%1").arg(recent.size())));
         CHECK(text("diagnosticsTitle") ==
               QString("Текущий запуск · ревизия %1").arg(source.revision));
+        const auto status = statusJson(shown, stats, source);
+        CHECK(QJsonDocument::fromJson(status).object() == full);
+        full.insert("quality", expected);
+        CHECK(QJsonDocument::fromJson(qualityJson(status, source.quality)).object() == full);
+        if (http)
+            CHECK(exported(run.httpPort()) == full);
         auto *panel = item("qualityPanel");
         const auto area = panel->mapRectToScene(panel->boundingRect());
         CHECK(QRectF(QPointF{}, size).contains(area));
@@ -136,8 +273,9 @@ void testPanel(QSize size, bool day, const QString &directory) {
     CHECK(find("journal") && !find("qualityPanel"));
     CHECK(item("toggleJournal")->property("label").toString().contains("Качество"));
     click("toggleJournal");
-    render("empty");
-    CHECK(text("serviceHTTP") == "HTTP: Отключено");
+    render("empty", 0, 0, 0);
+    CHECK(text("serviceHTTP") == (http ? QString("HTTP: 127.0.0.1:%1").arg(run.httpPort())
+                                       : QStringLiteral("HTTP: Отключено")));
     CHECK(text("status") == "Ожидание данных");
     CHECK(find("qualityEmpty") && !find("qualityBar0") && !find("qualitySaturated"));
     for (auto name : {"qualityGaps", "qualityIntervals", "qualityOutages", "qualityRecoveries"})
@@ -149,9 +287,10 @@ void testPanel(QSize size, bool day, const QString &directory) {
     send(UINT32_MAX - 1, 0ms);
     send(UINT32_MAX, 0ms);
     for (int i = 0; i < 5; ++i)
-        CHECK(model.reject(peregon::InputFailure::crc, time) == peregon::IngestResult::crc);
-    model.advance(time + 1500ms);
-    source.quality = model.quality();
+        send(0, 200ms, true);
+    // The input loop has serviced the queue throughout the outage.
+    time += 500ms;
+    CHECK(QTest::qWaitFor([&] { return shown.connection == peregon::Connection::lost; }));
     expected["outages"] = 1;
     expected["intervals"] = 1;
     expected["min_ms"] = 0;
@@ -159,7 +298,7 @@ void testPanel(QSize size, bool day, const QString &directory) {
     expected["last_ms"] = 0;
     expected["last_lost_frame"] = qint64(UINT32_MAX);
     expected["recent_ms"] = QJsonArray{0};
-    render("lost");
+    render("lost", 2, UINT32_MAX, 1500);
     CHECK(text("status") == "Нет связи" && text("age") == "Возраст 1500 мс");
     CHECK(text("counterCRC") == "5" && text("qualityLostFrame") == "4294967295");
     CHECK(text("qualityOutages") == "1" && text("qualityLastOutage") == "—");
@@ -167,8 +306,7 @@ void testPanel(QSize size, bool day, const QString &directory) {
     CHECK(item("qualityBar0")->property("sample").toString() == "0" && !find("qualityEmpty"));
     CHECK(!find("qualityBar1"));
 
-    send(0, 1500ms);
-    source.quality = model.quality();
+    send(0, 0ms);
     expected["intervals"] = 2;
     expected["max_ms"] = 1500;
     expected["last_ms"] = 1500;
@@ -176,7 +314,7 @@ void testPanel(QSize size, bool day, const QString &directory) {
     expected["last_restored_frame"] = 0;
     expected["last_outage_ms"] = 0;
     expected["recent_ms"] = QJsonArray{0, 1500};
-    render("restored");
+    render("restored", 3, 0, 0);
     CHECK(text("status") == "На связи" && text("age") == "Возраст 0 мс");
     CHECK(text("qualityRestoredFrame") == "0" && text("qualityLastOutage") == "0");
     CHECK(text("qualityRecoveries") == "1" && text("qualityLast") == "1500");
@@ -185,7 +323,7 @@ void testPanel(QSize size, bool day, const QString &directory) {
         send(number, 100ms);
     for (int i = 1; i <= 32; ++i)
         send(0x7ffffffdu + i, std::chrono::milliseconds(i * 10));
-    source.quality = model.quality();
+    CHECK(QTest::qWaitFor([&] { return saved == 3; }));
     expected["intervals"] = 37;
     expected["gaps"] = qint64(6442450938);
     expected["last_ms"] = 320;
@@ -193,7 +331,7 @@ void testPanel(QSize size, bool day, const QString &directory) {
     for (int i = 10; i <= 320; i += 10)
         samples.append(i);
     expected["recent_ms"] = samples;
-    const auto image = render("full");
+    const auto image = render("full", 38, 0x8000001du, 0);
     CHECK(text("qualityGaps") == "6442450938" && !find("qualitySaturated"));
     CHECK(text("qualityIntervals") == "37" && text("qualityWindow") == "32 / 32");
     CHECK(text("qualityMin") == "0" && text("qualityMax") == "1500" &&
@@ -213,20 +351,30 @@ void testPanel(QSize size, bool day, const QString &directory) {
     CHECK(!find("qualityPanel"));
     click("screenButton");
     CHECK(text("qualityIntervals") == "37");
-    source.quality.gaps = INT64_MAX;
-    source.quality.gaps_saturated = true;
-    expected["gaps"] = qint64(INT64_MAX);
-    expected["gaps_saturated"] = true;
-    render("saturated");
-    CHECK(text("qualityGaps") == "9223372036854775807");
-    CHECK(!text("qualitySaturated").isEmpty());
+    if (!http) {
+        // A separate display-only boundary needs billions of datagrams to reach via UDP.
+        ++source.revision;
+        source.quality.gaps = INT64_MAX;
+        source.quality.gaps_saturated = true;
+        expected["gaps"] = qint64(INT64_MAX);
+        expected["gaps_saturated"] = true;
+        update_panel(view, shown, stats, source);
+        render("saturated", 38, 0x8000001du, 0);
+        CHECK(text("qualityGaps") == "9223372036854775807");
+        CHECK(!text("qualitySaturated").isEmpty());
+    }
     click("toggleJournal");
     CHECK(find("journal") && !find("qualityPanel"));
+    window.close();
+    CHECK(QTest::qWaitFor([&] { return !window.isVisible(); }));
+    CHECK(!http || run.httpServer()->isFinished());
+    std::printf("PASS %s\n", qPrintable(scenario));
 }
 } // namespace
 
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(false);
 #ifdef Q_OS_WIN
     if (QGuiApplication::platformName() == QStringLiteral("offscreen"))
         QGuiApplication::setFont(QFont(QStringLiteral("Arial")));
@@ -236,5 +384,6 @@ int main(int argc, char **argv) {
     CHECK(directory.isEmpty() || QDir().mkpath(directory));
     for (auto size : {QSize(1024, 768), QSize(1280, 720), QSize(1920, 1080)})
         for (bool day : {false, true})
-            testPanel(size, day, directory);
+            for (bool http : {false, true})
+                testPanel(size, day, directory, http);
 }

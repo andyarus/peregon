@@ -93,7 +93,176 @@ class Export(unittest.TestCase):
             self.assertNotEqual(lab.main(self.args), 0)
 
 
+class Polling(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.panel, self.udp = Mock(), Mock()
+        self.panel.poll.return_value = None
+        self.udp.sendto.return_value = 24
+        self.plan = lab.make_plan(38)
+        reader_patch = patch.object(lab, "read_snapshot")
+        clock_patch = patch.object(lab, "time")
+        self.addCleanup(reader_patch.stop)
+        self.addCleanup(clock_patch.stop)
+        self.reader = reader_patch.start()
+        clock = clock_patch.start()
+        clock.perf_counter_ns.side_effect = lambda: self.now
+        clock.sleep.side_effect = self.sleep
+
+    def sleep(self, seconds):
+        self.now += round(seconds * 1e9)
+
+    def observe(self, step, samples):
+        lab.observe(step, samples, self.panel, self.udp, 1, 2)
+
+    def test_normal_cannot_replace_bad_reply_with_retry(self):
+        steps = self.plan["normal"]
+        replies = [snapshot(step["frame"]) for step in steps]
+        wrong = dict(snapshot(4), frame=999, connection="lost")
+        replies.insert(5, wrong)
+        self.reader.side_effect = replies
+        samples = []
+        with self.assertRaises(ValueError):
+            for step in steps:
+                self.observe(step, samples)
+            lab.verify("normal", steps, samples)
+        self.assertEqual(samples[-1]["status"], wrong)
+        self.assertEqual(self.reader.call_count, 6)
+        self.assertEqual(self.udp.sendto.call_count, 5)
+
+    def test_changed_rejection_cannot_wait_for_another_connection_state(self):
+        for name in ("crc", "duplicates", "foreign"):
+            with self.subTest(name=name):
+                _, first, rejected, *_ = self.plan[name]
+                prior = dict(snapshot(0), frame=first["frame"])
+                prior["readings"]["distance_m"] = first["frame"]
+                reply = dict(prior, age_ms=20, revision=2, rejected=rejected["expected"]["rejected"])
+                wrong = dict(reply, connection="lost")
+                self.reader.side_effect = [prior, wrong, reply]
+                samples = [dict(sent_ns=0, observed_ns=0, status=prior)]
+                with self.assertRaises(ValueError):
+                    self.observe(rejected, samples)
+                self.assertEqual(samples[-1]["status"], wrong)
+
+    def test_only_previous_snapshot_can_be_polled_again(self):
+        prior = snapshot(3)
+        for changes in (dict(frame=999), dict(session=39), dict(accepted_frames=3),
+                        dict(readings=None), dict(quality=dict(prior["quality"], gaps=1)),
+                        dict(accepted_frames=4.0), dict(revision=3), dict(age_ms=1),
+                        dict(revision=5), dict(revision=5, age_ms=True), dict(revision=5, age_ms=1500)):
+            with self.subTest(changes=changes):
+                wrong = dict(prior, **changes)
+                self.reader.side_effect = [wrong, dict(snapshot(4), revision=6)]
+                samples = [dict(sent_ns=0, observed_ns=0, status=prior)]
+                with self.assertRaises(ValueError):
+                    self.observe(self.plan["normal"][5], samples)
+                self.assertEqual(samples[-1]["status"], wrong)
+
+    def test_outage_permits_timer_ticks_and_repeated_publications(self):
+        ticks = [dict(snapshot(1), age_ms=i * 25, revision=2 + i) for i in range(60)]
+        lost = dict(snapshot(1), age_ms=1500, revision=62, connection="lost", readings=None)
+        lost["quality"].update(outages=1, last_lost_frame=1)
+        resumed = dict(snapshot(2), revision=63)
+        resumed["quality"].update(last_ms=1600, max_ms=1600, recent_ms=[100, 1600], outages=1,
+                                  recoveries=1, last_outage_ms=100, last_lost_frame=1,
+                                  last_restored_frame=2)
+        self.reader.side_effect = [*ticks, lost, lost, resumed]
+        samples = [dict(sent_ns=0, observed_ns=0, status=snapshot(1))]
+        self.observe(self.plan["outage"][3], samples)
+        self.assertEqual(samples[-1]["status"], lost)
+        self.observe(self.plan["outage"][4], samples)
+        self.assertEqual(samples[-1]["status"]["frame"], 2)
+        self.assertEqual(self.udp.sendto.call_count, 1)
+
+    def test_next_interval_respects_last_tick_and_observation_time(self):
+        for interval, age, valid in [(100, 0, False), (105, 10, False), (105, 5, True)]:
+            with self.subTest(interval=interval, age=age):
+                self.now = 400 * lab.MS
+                prior = snapshot(3)
+                tick = dict(prior, age_ms=105, revision=5)
+                new = dict(snapshot(4), age_ms=age, revision=6)
+                new["quality"].update(last_ms=interval, max_ms=interval,
+                                      recent_ms=[100, 100, 100, interval])
+                self.reader.side_effect = [prior, tick, new]
+                samples = [dict(sent_ns=self.now, observed_ns=self.now, status=prior)]
+                if valid:
+                    self.observe(self.plan["normal"][5], samples)
+                else:
+                    with self.assertRaises(ValueError):
+                        self.observe(self.plan["normal"][5], samples)
+                self.assertEqual(samples[-1]["status"], new)
+                self.assertEqual(samples[-1]["observed_ns"], 510 * lab.MS)
+
+    def test_outage_cannot_hide_an_age_regression_between_ticks(self):
+        prior = snapshot(1)
+        tick = dict(prior, age_ms=25, revision=3)
+        wrong = dict(prior, age_ms=20, revision=4)
+        self.reader.side_effect = [prior, tick, wrong, dict(prior, connection="lost", revision=5)]
+        samples = [dict(sent_ns=0, observed_ns=0, status=prior)]
+        with self.assertRaises(ValueError):
+            self.observe(self.plan["outage"][3], samples)
+        self.assertEqual(samples[-1]["status"], wrong)
+
+
 class Profiles(unittest.TestCase):
+    def test_unplanned_outage_between_two_live_publications(self):
+        steps = lab.make_plan(38)["crc"]
+        refused = dict(snapshot(0), age_ms=800, revision=2)
+        refused["rejected"]["crc"] = 1
+        for interval in (1499, 1500, 1501):
+            with self.subTest(interval=interval):
+                final = dict(snapshot(1), frame=2, revision=3, rejected=refused["rejected"])
+                final["readings"]["distance_m"] = 2
+                final["quality"].update(gaps=1, min_ms=interval, max_ms=interval,
+                                        last_ms=interval, recent_ms=[interval])
+                samples = [dict(sent_ns=None, observed_ns=0, status=snapshot()),
+                           dict(sent_ns=20 * lab.MS, observed_ns=20 * lab.MS, status=snapshot(0)),
+                           dict(sent_ns=40 * lab.MS, observed_ns=820 * lab.MS, status=refused),
+                           dict(sent_ns=820 * lab.MS, observed_ns=(20 + interval) * lab.MS,
+                                status=final)]
+                if interval == 1499:
+                    lab.verify("crc", steps, samples)
+                else:
+                    with self.assertRaises(ValueError):
+                        lab.verify("crc", steps, samples)
+
+    def test_common_receipt_times_across_the_whole_run(self):
+        steps = lab.make_plan(38)["normal"]
+        samples = [dict(sent_ns=None, observed_ns=0, status=snapshot())]
+        for i in range(11):
+            sent = (i + 1) * 100 * lab.MS
+            samples.append(dict(sent_ns=sent, observed_ns=sent + lab.MS, status=snapshot(i)))
+        samples[1].update(observed_ns=110 * lab.MS)
+        samples[1]["status"]["age_ms"] = 10
+        lab.verify("normal", steps, samples)
+        for ticks in ([[201 * lab.MS, 101]], [[199 * lab.MS, 99]], [[200 * lab.MS, 1500]]):
+            bad = deepcopy(samples)
+            bad[2]["ticks"] = ticks
+            with self.subTest(ticks=ticks), self.assertRaises(ValueError):
+                lab.verify("normal", steps, bad)
+        for first, later in ((90, 100), (101, 101), (99, 99)):
+            bad = deepcopy(samples)
+            for i in range(1, 11):
+                intervals = [first] + [later] * (i - 1)
+                bad[i + 1]["status"]["quality"].update(
+                    last_ms=intervals[-1], min_ms=min(intervals),
+                    max_ms=max(intervals), recent_ms=intervals)
+            with self.subTest(first=first, later=later), self.assertRaises(ValueError):
+                lab.verify("normal", steps, bad)
+
+    def test_refusal_uses_the_original_receipt_time(self):
+        steps = lab.make_plan(38)["crc"][:3]
+        refused = dict(snapshot(0), age_ms=20, revision=2)
+        refused["rejected"]["crc"] = 1
+        samples = [dict(sent_ns=None, observed_ns=0, status=snapshot()),
+                   dict(sent_ns=20 * lab.MS, observed_ns=30 * lab.MS,
+                        status=dict(snapshot(0), age_ms=10)),
+                   dict(sent_ns=40 * lab.MS, observed_ns=41 * lab.MS, status=refused)]
+        lab.verify("crc", steps, samples)
+        refused["age_ms"] = 10
+        with self.assertRaises(ValueError):
+            lab.verify("crc", steps, samples)
+
     def test_repeatable_plan_and_exact_gaps(self):
         plan = lab.make_plan(38)
         self.assertEqual(set(plan), {"normal", "fast", "loss-1", "loss-5", "loss-10", "loss-30",
@@ -113,7 +282,7 @@ class Profiles(unittest.TestCase):
 
     def test_detect_wrong_frame_before_next_send(self):
         step = lab.make_plan(38)["normal"][1]
-        samples = [dict(sent_ns=None, observed_ns=0)]
+        samples = [dict(sent_ns=None, observed_ns=0, status=snapshot())]
         wrong = dict(snapshot(0), frame=9)
         panel, udp = Mock(), Mock()
         panel.poll.return_value = None
@@ -142,6 +311,14 @@ class Profiles(unittest.TestCase):
             sent = (i + 1) * 100_000_000
             samples.append(dict(sent_ns=sent, observed_ns=sent + 1_000_000, status=snapshot(i)))
         lab.verify("normal", steps, samples)
+        # The HTTP client saw another tick just before the next frame arrived.
+        samples[3]["prior_age_ms"] = 100
+        lab.verify("normal", steps, samples)
+        for impossible in (True, -1, 101):
+            bad = deepcopy(samples)
+            bad[3]["prior_age_ms"] = impossible
+            with self.subTest(prior_age=impossible), self.assertRaises(ValueError):
+                lab.verify("normal", steps, bad)
         for broken in ([], samples[:-1], samples[:1] + samples):
             with self.assertRaises(ValueError):
                 lab.verify("normal", steps, broken)

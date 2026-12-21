@@ -17,8 +17,8 @@ struct LinkQuality {
     void addInterval(std::int64_t ms) {
         constexpr std::size_t window = 32;
         ++intervals;
-        min_ms = std::min(ms, min_ms.value_or(ms));
-        max_ms = std::max(ms, max_ms.value_or(ms));
+        min_ms = (std::min)(ms, min_ms.value_or(ms));
+        max_ms = (std::max)(ms, max_ms.value_or(ms));
         last_ms = ms;
         if (recent_ms.size() == window)
             recent_ms.erase(recent_ms.begin());
